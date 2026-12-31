@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Interactive Mechanic Settings</title>
+<style>
+  :root {
+    --bg: transparent;
+    --card: rgba(255, 255, 255, 0.045);
+    --border: rgba(255, 255, 255, 0.10);
+    --text: #f4f6fb;
+    --muted: #a6b0c3;
+    --accent: #ff4fa3;
+    --accent-2: #52e5ff;
+    --ok: #46e09a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 16px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .title {
+    font-size: 16px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+  }
+  .badge {
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid rgba(82, 229, 255, 0.35);
+    color: var(--accent-2);
+    background: rgba(82, 229, 255, 0.10);
+    white-space: nowrap;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    margin-bottom: 12px;
+  }
+  .section-label {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    text-transform: uppercase;
+    color: var(--accent-2);
+    margin-bottom: 10px;
+  }
+  .row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 10px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  }
+  .row:first-of-type { padding-top: 0; }
+  .row:last-of-type { padding-bottom: 0; border-bottom: none; }
+  .label {
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .desc {
+    color: var(--muted);
+    font-size: 12px;
+    margin-top: 2px;
+  }
+  .switch {
+    position: relative;
+    display: inline-block;
+    width: 42px;
+    height: 24px;
+    flex-shrink: 0;
+  }
+  .switch input {
+    opacity: 0;
+    width: 0;
+    height: 0;
+  }
+  .slider {
+    position: absolute;
+    cursor: pointer;
+    inset: 0;
+    background: rgba(255, 255, 255, 0.16);
+    border-radius: 999px;
+    transition: background 0.16s ease;
+  }
+  .slider::before {
+    content: "";
+    position: absolute;
+    width: 18px;
+    height: 18px;
+    left: 3px;
+    top: 3px;
+    background: #ffffff;
+    border-radius: 50%;
+    transition: transform 0.16s ease;
+  }
+  .switch input:checked + .slider {
+    background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  }
+  .switch input:checked + .slider::before {
+    transform: translateX(18px);
+  }
+  .range-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  input[type="range"] {
+    width: 130px;
+    accent-color: var(--accent-2);
+    cursor: pointer;
+  }
+  .val-pill {
+    min-width: 52px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    color: var(--accent-2);
+    font-size: 12px;
+  }
+  .note {
+    font-size: 12px;
+    color: var(--muted);
+    margin: 0;
+  }
+  .note strong { color: var(--text); }
+  .status {
+    margin-top: 8px;
+    font-size: 12px;
+    color: var(--ok);
+    min-height: 16px;
+  }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div class="title">Interactive Mechanic</div>
+    <span class="badge">Walk-Around Parts &bull; Work Orders</span>
+  </div>
+
+  <div class="card">
+    <div class="section-label">Workshop &amp; Walk-Around</div>
+
+    <div class="row">
+      <div>
+        <div class="label">Enable Mechanic Walk-Around Prompts</div>
+        <div class="desc">Shows live context prompts (<code>[E]</code>/<code>(X)</code> &amp; <code>[G]</code>/<code>(LB)</code>) as you walk around any vehicle's engine, doors, hood, trunk, or tires.</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="enabled" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="row">
+      <div>
+        <div class="label">Repair &amp; Install Duration</div>
+        <div class="desc">How long each part removal, replacement, tire mount, or engine service animation takes.</div>
+      </div>
+      <div class="range-wrap">
+        <input type="range" id="work_duration_ms" min="500" max="10000" step="250" value="2500" />
+        <span class="val-pill" id="work_duration_ms_val">2.5s</span>
+      </div>
+    </div>
+
+    <div class="row">
+      <div>
+        <div class="label">Proximity Prompt Radius</div>
+        <div class="desc">Maximum distance in meters from a vehicle part bone to show walk-around interaction prompts.</div>
+      </div>
+      <div class="range-wrap">
+        <input type="range" id="prompt_radius_m" min="1.2" max="5.0" step="0.2" value="2.6" />
+        <span class="val-pill" id="prompt_radius_m_val">2.6m</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-label">Immersion &amp; Economy</div>
+
+    <div class="row">
+      <div>
+        <div class="label">Paid Replacement Parts</div>
+        <div class="desc">OFF = Free Workshop sandbox mode. ON = Charges realistic part prices from your wallet (Customer Work Orders still pay cash rewards).</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="paid_parts" />
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="row">
+      <div>
+        <div class="label">Auto-Open Hood on Engine Work</div>
+        <div class="desc">Automatically pops the vehicle's hood open when servicing the engine, fuel tank, or performance tune.</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="auto_open_hood" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="row">
+      <div>
+        <div class="label">Drop Removed Panels on Ground</div>
+        <div class="desc">ON = Detached doors, hoods, and trunks physically drop onto the ground. OFF = Unbolts cleanly into your workshop.</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="drop_removed_panels" />
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="row">
+      <div>
+        <div class="label">Play GTA VI Mechanic Animations</div>
+        <div class="desc">Plays matched GTA VI scenarios (inspect engine, weld, angle grinder, clean rims, buff rag, toolbox) while working on parts.</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="play_animations" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
+  </div>
+
+  <div class="card">
+    <p class="note">
+      <strong>Controls:</strong> Open the <strong>Interactive Mechanic</strong> menu with the key assigned in VIper's
+      <strong>Key Bindings</strong> tab (or <code>L3 + R3</code> on controller). Walk up to any part of a car on foot
+      and press <code>E</code> / <code>(X)</code> or <code>G</code> / <code>(LB)</code> to take parts off or bolt new ones on!
+    </p>
+  </div>
+
+  <div class="status" id="status"></div>
+
+<script>
+(function () {
+  const BOOL_FIELDS = [
+    ["enabled", true],
+    ["paid_parts", false],
+    ["auto_open_hood", true],
+    ["drop_removed_panels", false],
+    ["play_animations", true],
+  ];
+  let cachedConfig = {};
+  const statusEl = document.getElementById("status");
+  const durEl = document.getElementById("work_duration_ms");
+  const durVal = document.getElementById("work_duration_ms_val");
+  const radEl = document.getElementById("prompt_radius_m");
+  const radVal = document.getElementById("prompt_radius_m_val");
+
+  function setStatus(msg) {
+    statusEl.textContent = msg;
+    if (msg) {
+      setTimeout(() => {
+        if (statusEl.textContent === msg) statusEl.textContent = "";
+      }, 2200);
+    }
+  }
+
+  function updateRangeLabels() {
+    const ms = Number(durEl.value) || 2500;
+    durVal.textContent = (ms / 1000).toFixed(2).replace(/\.00$/, ".0") + "s";
+    const rad = Number(radEl.value) || 2.6;
+    radVal.textContent = rad.toFixed(1) + "m";
+  }
+
+  function applyParsed(parsed) {
+    cachedConfig = parsed && typeof parsed === "object" ? parsed : {};
+    const mod = cachedConfig.mod || {};
+    for (const [key, defVal] of BOOL_FIELDS) {
+      const el = document.getElementById(key);
+      if (el) el.checked = typeof mod[key] === "boolean" ? mod[key] : defVal;
+    }
+    const ms = typeof mod.work_duration_ms === "number" ? mod.work_duration_ms : 2500;
+    durEl.value = String(Math.max(500, Math.min(10000, Math.round(ms))));
+    const rad = typeof mod.prompt_radius_m === "number" ? mod.prompt_radius_m : 2.6;
+    radEl.value = String(Math.max(1.2, Math.min(5.0, rad)));
+    updateRangeLabels();
+  }
+
+  function saveCurrent() {
+    updateRangeLabels();
+    if (!window.viperMod) return;
+    const next = Object.assign({}, cachedConfig);
+    next.mod = Object.assign({}, next.mod || {});
+    for (const [key] of BOOL_FIELDS) {
+      const el = document.getElementById(key);
+      if (el) next.mod[key] = !!el.checked;
+    }
+    next.mod.work_duration_ms = Math.max(500, Math.min(10000, Math.round(Number(durEl.value) || 2500)));
+    next.mod.prompt_radius_m = Math.round(Math.max(1.2, Math.min(5.0, Number(radEl.value) || 2.6)) * 10) / 10;
+    cachedConfig = next;
+    window.viperMod.saveParsed(next);
+    setStatus("Saved");
+  }
+
+  for (const [key] of BOOL_FIELDS) {
+    const el = document.getElementById(key);
+    if (el) el.addEventListener("change", saveCurrent);
+  }
+  durEl.addEventListener("input", updateRangeLabels);
+  durEl.addEventListener("change", saveCurrent);
+  radEl.addEventListener("input", updateRangeLabels);
+  radEl.addEventListener("change", saveCurrent);
+  updateRangeLabels();
+
+  if (window.viperMod) {
+    window.viperMod.getParsed().then(applyParsed).catch(() => {});
+    if (typeof window.viperMod.onConfig === "function") {
+      window.viperMod.onConfig(() => {
+        window.viperMod.getParsed().then(applyParsed).catch(() => {});
+      });
+    }
+  }
+})();
+</script>
+</body>
+</html>

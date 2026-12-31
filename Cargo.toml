@@ -1,0 +1,28 @@
+[package]
+name = "viper-interactive-mechanic"
+description = "Interactive FiveM-style walk-around vehicle mechanic for GTA VI: inspect engine/body/panels/wheels/glass by bone proximity, physically detach and install individual doors/hood/trunk/tires/windows with timed GTA VI mechanic animations, tune performance & swap native custom parts right outside the car, wash/respray, and complete paid Customer Work Orders."
+version = "0.1.0-beta"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+name = "viper_interactive_mechanic"
+crate-type = ["cdylib"]
+
+[dependencies]
+viper = { git = "https://github.com/viper-community/viper", rev = "4e6f1473ef2384a24f3f5149c839bb2c933d2428" }
+viper-rt = { git = "https://github.com/viper-community/viper", rev = "4e6f1473ef2384a24f3f5149c839bb2c933d2428" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

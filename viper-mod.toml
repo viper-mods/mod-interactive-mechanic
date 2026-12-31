@@ -1,0 +1,7 @@
+id = "interactive-mechanic"
+dll = "viper_interactive_mechanic.dll"
+name = "Interactive Mechanic"
+description = "Become an interactive hands-on mechanic in GTA VI! Walk around any vehicle to inspect and work on exact parts by bone proximity (Engine Bay, Doors, Hood, Trunk, Wheels/Tires, Windows, Exhaust): physically detach and bolt on brand-new individual panels without wiping other damage, unbolt/mount individual tires or upgrade to bulletproof tires, rebuild smoking engines, swap performance tunes and live native vehicle custom parts right outside the car, wash & respray, and take on damaged Customer Work Orders with live checklists, map blips, cash payouts, and persistent Mechanic Career ranks. Includes timed GTA VI mechanic animations, context walk-around prompts ([E]/(X) & [G]/(LB)), standardized Mod Menu, and VIper Launcher settings UI."
+license = "GPL-3.0-or-later"
+abi = 2
+ui = "viper_interactive_mechanic.ui.html"
