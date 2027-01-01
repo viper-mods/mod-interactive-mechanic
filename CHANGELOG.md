@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.0-beta.7
+
+- **P0 FIX — Eliminated All Movement / Control Lockout Vectors**:
+  - Removed the 2nd `ButtonPrompt` (`Key::G` / `PadButton::Left`, which collided with SDK `MENU_BUTTONS` `BTN_DPAD_LEFT`) — restored the single proven, conflict-free **`[E]` / `D-Pad Right`** world prompt that had zero control lockouts across `beta3`–`beta5`!
+  - **Triple Collision Disable on Carried 3D Props**: `attach_carry_prop` now calls ALL THREE verified GTA VI `1.0.2.1` collision natives (`SET_ENTITY_COLLISION(prop, false, false)`, `SET_ENTITY_COMPLETELY_DISABLE_COLLISION(prop, false, false)` `0xB7EC78A51FA7F137`, AND `SET_ENTITY_NO_COLLISION_ENTITY(prop, ped, false)` `0x7DDC3C721FC840F9`) so bulky carried car parts (doors, hoods, engine blocks, bumpers) can NEVER trap the player physics capsule!
+  - **No Default Locking Carry Animation**: Gated `PLAY_ENTITY_SCRIPTED_ANIM` (`duration_ms = -1`) behind the opt-in `play_animations` toggle (OFF by default) so carrying 3D car-part props NEVER touches ped locomotion or traps walking controls.
+  - **Anti-Bounce Menu Watchdog & Unfreeze Rescue**: Added a `1000 ms` menu-close cooldown (`Event::Closed` + `m.close()`) so `[E]` / `D-Pad Right` can NEVER bounce or auto-reopen the menu, auto-drop carried props on teleport (`> 35 m`) / vehicle entry / death / unload, and added `FREEZE_ENTITY_POSITION(ped, false)` to `Emergency Reset` / `mechanic_unstuck`.
+- **Streamlined Single-Button Bone Part Picker UX**:
+  - With the hood closed: `[E]` / `D-Pad Right` at the front hood pops the hood (`Pop Hood (Start Mechanic Work)`).
+  - With the hood up (Mechanic Mode ACTIVE!): `[E]` / `D-Pad Right` at ANY bone (Engine Bay, Hood, Doors, Trunk, Wheels, Exhaust — attached OR detached!) opens the **Bone Part Picker** directly for that exact bone — row 0 is the quick detach/install/close action, followed immediately by Forged Engine Block, Nitrous N2O Kit, all 6 ECU/Turbo Stages, Bulletproof Tires, Drift Slicks vs Street Grip, Forged Suspension, Performance Exhaust, Shop Respray, and **FIXED Native Vehicle Custom Parts** (`_ADD_MOD_ITEM_TO_VEHICLE` `0xF8D9720AB9633C40` / `_REMOVE_MOD_ITEM_FROM_VEHICLE` `0xBAF45734DD937C4E`)!
+  - While carrying a 3D prop, walk up to the bone for `[E]: Fit <Part>`, or walk > 2.8 m away from the car for `[E]: Drop / Set Down <Part>`!
+
 ## v0.1.0-beta.6
 
 - **FIX — Real GTA VI Native Custom Part Installing (`_ADD_MOD_ITEM_TO_VEHICLE` / `_REMOVE_MOD_ITEM_FROM_VEHICLE`)**:

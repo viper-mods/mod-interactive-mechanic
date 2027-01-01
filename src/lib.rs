@@ -71,13 +71,15 @@ const STORE_INSTALLED: &str = "career.parts_installed";
 const STORE_REMOVED: &str = "career.parts_removed";
 const STORE_EARNED: &str = "career.total_earned";
 
-// Context button prompts (conflict-free on foot near open-hood parked cars, withdrawn instantly in vehicles):
-// - `[E]` / `D-Pad Right`: quick action (Detach / Install / Fit Carried Part / Pop Hood)
-// - `[G]` / `D-Pad Left`: open Bone Part Picker directly for the bone you are standing at (or Drop Carried Part)
+// Single proven, conflict-free context button prompt (`[E]` / `D-Pad Right`):
+// - Closed hood: `Pop Hood (Start Mechanic Work)`
+// - Open hood / On Duty at ANY car bone: opens Bone Part Picker directly for that bone!
+// - Carrying a 3D prop: `Fit <Part>` at matching bone, or `Drop / Set Down <Part>` away from car!
 const PROMPT_PRIMARY: &str = "mechanic_interact";
-const PROMPT_PICK_PART: &str = "mechanic_pick_part";
 /// Lightweight heartbeat interval (ms); avoids per-frame native spam.
 const HEARTBEAT_MS: u64 = 350;
+/// Cooldown (ms) after closing our menu before `[E]` / `D-Pad Right` can open it again (zero bounce!).
+const MENU_REOPEN_COOLDOWN_MS: u64 = 1_000;
 /// Nearest-garage blip refresh cadence (ms).
 const GARAGE_BLIP_REFRESH_MS: u64 = 3_000;
 
@@ -253,6 +255,10 @@ struct ModState {
     open_to_bone: Option<VehiclePartZone>,
     /// Last bone zone shown in `PAGE_BONE_PICKER` so refreshes stay locked to the chosen bone.
     active_picker_zone: Option<VehiclePartZone>,
+    /// Timestamp (ms) when our menu last closed — enforces `MENU_REOPEN_COOLDOWN_MS` anti-bounce guard.
+    last_menu_close_ms: u64,
+    /// Last seen player position to detect teleports (> 35m jump) and auto-drop carried props cleanly.
+    last_player_pos: Option<Pt3>,
     /// Dynamic row maps for menu dispatch.
     main_actions: Vec<MainRowAction>,
     bone_picker_actions: Vec<BonePickerAction>,
@@ -294,6 +300,8 @@ impl ModState {
             selected_custom_slot: 0,
             open_to_bone: None,
             active_picker_zone: None,
+            last_menu_close_ms: 0,
+            last_player_pos: None,
             main_actions: Vec::new(),
             bone_picker_actions: Vec::new(),
             panel_actions: Vec::new(),
@@ -551,8 +559,10 @@ fn start_carrying_part(
     let label = carry_part_label(op);
     let now = g.now_ms();
 
-    // Probe carry anim dict lazily once via DOES_ANIM_DICT_EXIST.
-    let anim_dc = {
+    // Optional carry animation ONLY when user explicitly opted into `play_animations` (OFF by default
+    // so carrying 3D car-part props NEVER touches ped locomotion or traps walking controls!).
+    let play_anims = state.borrow().cfg.play_animations;
+    let anim_dc = if play_anims {
         let probed = state.borrow().carry_anim_probed;
         if !probed {
             let found = natives::probe_carry_anim(g);
@@ -563,6 +573,8 @@ fn start_carrying_part(
         } else {
             state.borrow().carry_anim_dict_clip
         }
+    } else {
+        None
     };
 
     {
@@ -586,20 +598,22 @@ fn start_carrying_part(
     };
 
     let _ = try_attach_carried_prop(g, &mut carried, now);
-    if let Some((dh, ch)) = anim_dc {
-        if natives::try_play_carry_anim(g, dh, ch) {
-            carried.anim_started = true;
+    if play_anims {
+        if let Some((dh, ch)) = anim_dc {
+            if natives::try_play_carry_anim(g, dh, ch) {
+                carried.anim_started = true;
+            }
         }
     }
 
     let msg = if is_removed_scrap {
         format!(
-            "Holding removed {label} — walk away to Set Down ([E]/Right), or back to {} to Re-Mount!",
+            "Holding removed {label} — walk away & press [E] to Drop, or to {} to Re-Mount!",
             target_zone.label()
         )
     } else {
         format!(
-            "Carrying {label} — walk to {} & press [E] / D-Pad Right to fit!",
+            "Carrying {label} — walk to {} & press [E] / D-Pad Right to fit! (Walk away to Drop)",
             target_zone.label()
         )
     };
@@ -871,7 +885,6 @@ fn resolve_vehicle_zone(
 
 fn withdraw_all_prompts(g: &Game<'_>, st: &mut ModState) {
     g.withdraw_prompt(PROMPT_PRIMARY);
-    g.withdraw_prompt(PROMPT_PICK_PART);
     st.proximity = None;
 }
 
@@ -940,7 +953,7 @@ fn execute_op_now(
                 st.hood_notified_veh = Some(h);
                 drop(st);
                 let _ = g.notify(
-                    "Hood open — Mechanic Mode ACTIVE! Press [E] to detach/fit or [G] / D-Pad Left at any bone to Choose / Swap Parts!",
+                    "Hood open — Mechanic Mode ACTIVE! Walk to any car part & press [E] / D-Pad Right to Choose / Swap Parts!",
                 );
             }
         }
@@ -1568,6 +1581,26 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         return Ok(Flow::Continue);
     }
 
+    // 1b. Teleport watchdog: if the player jumped > 35m in one heartbeat (e.g. Trainer teleport),
+    // immediately drop any carried 3D prop and withdraw prompts cleanly.
+    let teleported = {
+        let mut st = state.borrow_mut();
+        let prev = st.last_player_pos.replace(player_pos);
+        prev.is_some_and(|p| p.dist(player_pos) > 35.0)
+    };
+    if teleported {
+        let mut st = state.borrow_mut();
+        if st.carried.is_some() {
+            clear_carried_part(g, &mut st, None);
+        }
+        if st.proximity.is_some() {
+            withdraw_all_prompts(g, &mut st);
+        }
+        if st.active_job.is_some() {
+            cancel_active_job(g, &mut st, None, false);
+        }
+    }
+
     // Evict dead vehicle handles from persistent DetachedParts map (never clears live vehicles!).
     state.borrow_mut().prune_dead_detached(g);
 
@@ -1654,13 +1687,14 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
     }
 
     // 3b. Active Physical Carry-to-Fit Loop (FiveM jim-mechanic style):
-    // Streams & attaches the 3D prop, maintains upper-body carry anim, and shows Fit / Set Down prompt.
+    // Streams & attaches the collision-free 3D prop and shows single `[E]` / `D-Pad Right` Fit / Drop prompt.
     let has_carried = state.borrow().carried.is_some();
     if has_carried {
         let menu_open = viper::host::any_menu_blocking();
-        let (target_veh_h, target_zone, fit_op, is_scrap, label, anim_dc, anim_started, radius) = {
+        let (target_veh_h, target_zone, fit_op, is_scrap, label, anim_dc, anim_started, play_anims, radius) = {
             let mut st = state.borrow_mut();
             let anim_dc = st.carry_anim_dict_clip;
+            let play_anims = st.cfg.play_animations;
             let radius = st.cfg.prompt_radius_m;
             if let Some(c) = st.carried.as_mut() {
                 let _ = try_attach_carried_prop(g, c, now);
@@ -1672,6 +1706,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
                     c.label.clone(),
                     anim_dc,
                     c.anim_started,
+                    play_anims,
                     radius,
                 )
             } else {
@@ -1679,7 +1714,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
             }
         };
 
-        if !anim_started {
+        if play_anims && !anim_started {
             if let Some((dh, ch)) = anim_dc {
                 if natives::try_play_carry_anim(g, dh, ch) {
                     if let Some(c) = state.borrow_mut().carried.as_mut() {
@@ -1712,12 +1747,10 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
             let mut st = state.borrow_mut();
             st.carry_prompt_action = None;
             g.withdraw_prompt(PROMPT_PRIMARY);
-            g.withdraw_prompt(PROMPT_PICK_PART);
         } else if fit_op.is_some() && dist_zone <= fit_reach {
             let verb = if is_scrap { "Re-Mount" } else { "Fit" };
             let prompt_txt = format!("{verb} {label}");
             let _ = g.offer_prompt(PROMPT_PRIMARY, &prompt_txt);
-            let _ = g.offer_prompt(PROMPT_PICK_PART, &format!("Drop {label}"));
             let mut st = state.borrow_mut();
             st.carry_prompt_action = Some(CarryPromptAction::FitAtBone);
             if let Some(c) = st.carried.as_mut() {
@@ -1726,15 +1759,15 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
                 }
                 c.subtitle = g
                     .subtitle(
-                        &format!("Ready! Press [E] to {verb} {label}  |  [G] to Drop"),
+                        &format!("Ready! Press [E] / D-Pad Right to {verb} {label}"),
                         550,
                     )
                     .ok();
             }
-        } else if is_scrap && dist_car >= 2.8 {
-            let prompt_txt = format!("Set Down {label}");
+        } else if dist_car >= 2.8 {
+            // Walk away from the car (> 2.8m) to drop ANY carried part cleanly with `[E]` / `D-Pad Right`!
+            let prompt_txt = format!("Drop / Set Down {label}");
             let _ = g.offer_prompt(PROMPT_PRIMARY, &prompt_txt);
-            let _ = g.offer_prompt(PROMPT_PICK_PART, &format!("Drop {label}"));
             let mut st = state.borrow_mut();
             st.carry_prompt_action = Some(CarryPromptAction::SetDownScrap);
             if let Some(c) = st.carried.as_mut() {
@@ -1743,7 +1776,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
                 }
                 c.subtitle = g
                     .subtitle(
-                        &format!("Press [E] / D-Pad Right to Set Down {label}"),
+                        &format!("Press [E] / D-Pad Right to Drop {label}"),
                         550,
                     )
                     .ok();
@@ -1752,19 +1785,18 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
             let mut st = state.borrow_mut();
             st.carry_prompt_action = None;
             g.withdraw_prompt(PROMPT_PRIMARY);
-            let _ = g.offer_prompt(PROMPT_PICK_PART, &format!("Drop {label}"));
             if let Some(c) = st.carried.as_mut() {
                 if let Some(old) = c.subtitle.take() {
                     g.remove_subtitle(old);
                 }
                 let guide = if is_scrap {
                     format!(
-                        "Carrying {label} — walk to {} to Re-Mount, or press [G] / D-Pad Left to Drop",
+                        "Carrying {label} — walk to {} to Re-Mount, or step away (>3m) to Drop",
                         target_zone.label()
                     )
                 } else {
                     format!(
-                        "Carrying {label} — walk to {} ({:.1}m) to fit  |  [G] to Drop",
+                        "Carrying {label} — walk to {} ({:.1}m) to fit",
                         target_zone.label(),
                         dist_zone
                     )
@@ -1804,6 +1836,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
     if !enabled
         || busy
         || viper::host::any_menu_blocking()
+        || now.saturating_sub(state.borrow().last_menu_close_ms) < MENU_REOPEN_COOLDOWN_MS
         || (!on_duty && !hood_auto_mode)
         || (garage_only && active_garage(player_pos).is_none())
     {
@@ -1878,7 +1911,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
             };
             if should_toast {
                 let _ = g.notify(
-                    "Mechanic Mode Active (Hood Up)! Press [E] to detach/fit or [G] / D-Pad Left at any bone to Choose / Swap Parts!",
+                    "Mechanic Mode Active (Hood Up)! Walk to any car part & press [E] / D-Pad Right to Choose / Swap Parts!",
                 );
             }
         }
@@ -1893,8 +1926,10 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         };
 
         let prompts = prompts_for_zone(hit.zone, &diag);
-        let _ = g.offer_prompt(PROMPT_PRIMARY, &prompts.primary_label);
-        let _ = g.offer_prompt(PROMPT_PICK_PART, "Choose / Swap Parts");
+        // Single clean prompt: pressing `[E]` / `D-Pad Right` at ANY bone opens the Bone Part Picker
+        // directly for that bone (quick detach/install is Row 0, plus all custom/performance parts)!
+        let bone_prompt = format!("Work on {} (Choose Parts)", hit.zone.label());
+        let _ = g.offer_prompt(PROMPT_PRIMARY, &bone_prompt);
         state.borrow_mut().proximity = Some(ProximityTarget {
             veh: veh_h,
             zone: Some(hit.zone),
@@ -1924,7 +1959,6 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
     if at_hood && natives::does_door_exist(g, veh_h, DoorSlot::Hood) {
         let label = String::from("Pop Hood (Start Mechanic Work)");
         let _ = g.offer_prompt(PROMPT_PRIMARY, &label);
-        g.withdraw_prompt(PROMPT_PICK_PART);
         state.borrow_mut().proximity = Some(ProximityTarget {
             veh: veh_h,
             zone: None,
@@ -1981,12 +2015,14 @@ impl MechanicMenu {
                 return false;
             }
             if start_carrying_part(g, &self.state, veh, op, false).is_ok() {
+                self.state.borrow_mut().last_menu_close_ms = g.now_ms();
                 m.close();
                 return true;
             }
         }
 
         if matches!(begin_mechanic_op(g, &self.state, veh, op), Ok(true)) {
+            self.state.borrow_mut().last_menu_close_ms = g.now_ms();
             m.close();
             true
         } else {
@@ -3706,9 +3742,17 @@ impl MenuHandler for MechanicMenu {
                     }
                     _ => {}
                 }
-                if !closed {
+                if closed {
+                    self.state.borrow_mut().last_menu_close_ms = g.now_ms();
+                } else {
                     self.refresh_current_page(g, m);
                 }
+            }
+            Event::Closed => {
+                let mut st = self.state.borrow_mut();
+                st.last_menu_close_ms = g.now_ms();
+                st.open_to_bone = None;
+                withdraw_all_prompts(g, &mut st);
             }
             _ => {}
         }
@@ -3868,62 +3912,28 @@ fn register(m: &mut Mod) {
                     .borrow()
                     .proximity
                     .as_ref()
-                    .map(|p| (p.veh, p.prompts.primary_op));
-                if let Some((veh_h, op)) = picked {
-                    if let Some(veh) = g.vehicle_from_handle(veh_h) {
+                    .map(|p| (p.veh, p.zone, p.prompts.primary_op));
+                if let Some((veh_h, zone_opt, op)) = picked {
+                    if let Some(zone) = zone_opt {
+                        // Active Mechanic Mode at a car bone -> open Bone Part Picker directly for
+                        // this exact bone (with 1000ms anti-bounce cooldown on close!).
+                        let now = g.now_ms();
+                        let cool_ok = now.saturating_sub(st_p.borrow().last_menu_close_ms)
+                            >= MENU_REOPEN_COOLDOWN_MS;
+                        if cool_ok {
+                            {
+                                let mut st = st_p.borrow_mut();
+                                st.open_to_bone = Some(zone);
+                                withdraw_all_prompts(g, &mut st);
+                            }
+                            g.open_menu();
+                        }
+                    } else if let Some(veh) = g.vehicle_from_handle(veh_h) {
+                        // Closed front hood -> instant `Pop Hood (Start Mechanic Work)`!
                         if veh.speed().unwrap_or(99.0) < MAX_WORK_VEHICLE_SPEED_MPS {
                             let _ = begin_mechanic_op(g, &st_p, &veh, op)?;
                         }
                     }
-                }
-                Ok(())
-            },
-        );
-    }
-
-    // Second conflict-free bone prompt: `[G]` / `D-Pad Left` -> opens the Bone Part Picker
-    // DIRECTLY for the car bone you are standing at (attached OR already detached!), or drops
-    // any carried 3D car-part prop in one press.
-    {
-        let st_pick = state.clone();
-        m.button_prompt(
-            ButtonPrompt::new(PROMPT_PICK_PART, PadButton::Left, Key::G).priority(44),
-            move |g| {
-                if viper::host::any_menu_blocking() {
-                    return Ok(());
-                }
-                let Ok(me) = g.player() else {
-                    return Ok(());
-                };
-                if me.vehicle().ok().flatten().is_some() {
-                    let mut st = st_pick.borrow_mut();
-                    clear_carried_part(g, &mut st, None);
-                    withdraw_all_prompts(g, &mut st);
-                    return Ok(());
-                }
-
-                // If carrying a 3D part prop, `[G]` / `D-Pad Left` drops it immediately.
-                let carrying_lbl = st_pick.borrow().carried.as_ref().map(|c| c.label.clone());
-                if let Some(lbl) = carrying_lbl {
-                    let mut st = st_pick.borrow_mut();
-                    clear_carried_part(g, &mut st, Some(&format!("Dropped {lbl}.")));
-                    withdraw_all_prompts(g, &mut st);
-                    return Ok(());
-                }
-
-                // Otherwise open the Bone Part Picker directly for the bone you're standing at!
-                let zone_opt = st_pick
-                    .borrow()
-                    .proximity
-                    .as_ref()
-                    .and_then(|p| p.zone);
-                if let Some(zone) = zone_opt {
-                    {
-                        let mut st = st_pick.borrow_mut();
-                        st.open_to_bone = Some(zone);
-                        withdraw_all_prompts(g, &mut st);
-                    }
-                    g.open_menu();
                 }
                 Ok(())
             },

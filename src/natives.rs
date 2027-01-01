@@ -109,6 +109,9 @@ const NATIVE_GET_PED_BONE_INDEX: u64 = 0x41A5_51CE_C0BD_72F7; // RVA 0x04BCBFF0
 const NATIVE_ATTACH_ENTITY_TO_ENTITY: u64 = 0x54F8_6920_9464_42C7; // RVA 0x03C05B90 (14-slot verified layout)
 const NATIVE_DETACH_ENTITY: u64 = 0x4071_352C_9B32_1629; // RVA 0x03C071E0
 const NATIVE_SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6; // RVA 0x03C134D0
+const NATIVE_SET_ENTITY_COMPLETELY_DISABLE_COLLISION: u64 = 0xB7EC_78A5_1FA7_F137; // RVA 0x03C13540
+const NATIVE_SET_ENTITY_NO_COLLISION_ENTITY: u64 = 0x7DDC_3C72_1FC8_40F9; // RVA 0x03C14850
+const NATIVE_FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485; // RVA 0x03C08A00
 const NATIVE_DELETE_ENTITY: u64 = 0x42E6_5B68_B32C_7387; // RVA 0x03C06FF0
 
 /// Verified GTA VI `1.0.2.1` scripted upper-body animation natives (`trainer/char_extras.rs`).
@@ -646,10 +649,15 @@ pub fn start_bounded_crouch(g: &Game<'_>, duration_ms: i32) {
     let _ = unsafe { g.call_by_hash(NATIVE_TASK_CROUCH, &a, 0) };
 }
 
-/// Releases any active mechanic task cleanly so PC & gamepad locomotion is 100% unblocked.
+/// Releases any active mechanic task & guarantees the player ped is NEVER frozen in place.
 pub fn clear_mechanic_tasks(g: &Game<'_>) {
     let Ok(me) = g.player() else { return };
     if let Ok(ped) = me.entity().handle() {
+        let mut unfreeze = Args::new();
+        unfreeze.handle(ped).bool(false);
+        // SAFETY: ENTITY::FREEZE_ENTITY_POSITION(Handle, bool) -> void (RVA 0x03C08A00)
+        let _ = unsafe { g.call_by_hash(NATIVE_FREEZE_ENTITY_POSITION, &unfreeze, 0) };
+
         let mut a = Args::new();
         a.handle(ped).bool(true);
         // SAFETY: TASK::CLEAR_PED_TASKS(Handle ped, bool) -> void
@@ -682,7 +690,25 @@ pub fn set_entity_collision(g: &Game<'_>, entity: ScriptHandle, toggle: bool) {
     let _ = unsafe { g.call_by_hash(NATIVE_SET_ENTITY_COLLISION, &a, 0) };
 }
 
-/// Attaches a carried car-part prop to the player's upper torso (`SKEL_SPINE3`) with collision off.
+/// Triple-disables collision on a carried prop (FiveM / RAGE standard):
+/// 1. `SET_ENTITY_COLLISION(prop, false, false)`
+/// 2. `SET_ENTITY_COMPLETELY_DISABLE_COLLISION(prop, false, false)`
+/// 3. `SET_ENTITY_NO_COLLISION_ENTITY(prop, ped, false)`
+/// Guarantees an attached door/hood/engine block can NEVER trap the player's capsule!
+pub fn disable_carry_prop_collision(g: &Game<'_>, prop: ScriptHandle, ped: ScriptHandle) {
+    set_entity_collision(g, prop, false);
+    let mut comp = Args::new();
+    comp.handle(prop).bool(false).bool(false);
+    // SAFETY: ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(Handle, bool, bool) -> void (RVA 0x03C13540)
+    let _ = unsafe { g.call_by_hash(NATIVE_SET_ENTITY_COMPLETELY_DISABLE_COLLISION, &comp, 0) };
+
+    let mut pair = Args::new();
+    pair.handle(prop).handle(ped).bool(false);
+    // SAFETY: ENTITY::SET_ENTITY_NO_COLLISION_ENTITY(Handle, Handle, bool) -> void (RVA 0x03C14850)
+    let _ = unsafe { g.call_by_hash(NATIVE_SET_ENTITY_NO_COLLISION_ENTITY, &pair, 0) };
+}
+
+/// Attaches a carried car-part prop to the player's upper torso (`SKEL_SPINE3`) with triple collision off.
 pub fn attach_carry_prop(
     g: &Game<'_>,
     prop: ScriptHandle,
@@ -690,7 +716,7 @@ pub fn attach_carry_prop(
     offset: (f32, f32, f32),
     rot_deg: (f32, f32, f32),
 ) -> bool {
-    set_entity_collision(g, prop, false);
+    disable_carry_prop_collision(g, prop, ped);
     let bone_idx = get_ped_bone_index(g, ped, BONE_SKEL_SPINE3).unwrap_or(0);
     let mut a = Args::new();
     // Verified 14-slot GTA VI 1.0.2.1 layout (`dual-wield`, `driveby-any-weapon`, `rusty-anchor-band`).
@@ -705,7 +731,10 @@ pub fn attach_carry_prop(
         .bool(true)
         .i32(2);
     // SAFETY: ENTITY::ATTACH_ENTITY_TO_ENTITY (0x54F8_6920_9464_42C7)
-    unsafe { g.call_by_hash(NATIVE_ATTACH_ENTITY_TO_ENTITY, &a, 0) }.is_some()
+    let ok = unsafe { g.call_by_hash(NATIVE_ATTACH_ENTITY_TO_ENTITY, &a, 0) }.is_some();
+    // Re-assert collision-off after attach so physics never re-enables capsule contact.
+    disable_carry_prop_collision(g, prop, ped);
+    ok
 }
 
 /// Detaches and deletes a carried prop cleanly so zero objects leak on fit, drop, car entry, or unload.
