@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.1-beta.2
+
+- Carry props now check the streaming request, model store and live drawables. A resident matching panel, door or tire variant can stand in after a timeout. Fitting remains available if no mesh loads.
+- Use the GTA VI upper-spine bone and check attachment and visibility on the next heartbeat. Carry animations remain optional and off by default.
+- Removed windows and successfully removed custom parts now enter the same carry and refit flow as doors and tires.
+- Log removals, requests, load results, object handles, attachment checks and cleanup reasons once per transition. Release the model on cleanup.
+
 ## v0.1.1-beta.1
 
 - Versioning: published as `0.1.1-beta.1` (semver-clean) because `0.1.0-beta.8` sorts *older* than the current stable `0.1.0-beta7` under SemVer (`beta` < `beta7`).

@@ -105,14 +105,14 @@ const NATIVE_CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
 const NATIVE_CLEAR_PED_SECONDARY_TASK: u64 = 0x06DF_28F8_E893_1309;
 
 /// Verified GTA VI `1.0.2.1` prop attach/detach/delete/collision & ped bone natives.
-const NATIVE_GET_PED_BONE_INDEX: u64 = 0x41A5_51CE_C0BD_72F7; // RVA 0x04BCBFF0
+const NATIVE_IS_ENTITY_ATTACHED_TO_ENTITY: u64 = 0x6B68_FAC1_EAB5_C3AD;
+const NATIVE_IS_ENTITY_VISIBLE: u64 = 0x805B_FB35_0036_9134;
 const NATIVE_ATTACH_ENTITY_TO_ENTITY: u64 = 0x54F8_6920_9464_42C7; // RVA 0x03C05B90 (14-slot verified layout)
 const NATIVE_DETACH_ENTITY: u64 = 0x4071_352C_9B32_1629; // RVA 0x03C071E0
 const NATIVE_SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6; // RVA 0x03C134D0
 const NATIVE_SET_ENTITY_COMPLETELY_DISABLE_COLLISION: u64 = 0xB7EC_78A5_1FA7_F137; // RVA 0x03C13540
 const NATIVE_SET_ENTITY_NO_COLLISION_ENTITY: u64 = 0x7DDC_3C72_1FC8_40F9; // RVA 0x03C14850
 const NATIVE_FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485; // RVA 0x03C08A00
-const NATIVE_DELETE_ENTITY: u64 = 0x42E6_5B68_B32C_7387; // RVA 0x03C06FF0
 
 /// Verified GTA VI `1.0.2.1` scripted upper-body animation natives (`trainer/char_extras.rs`).
 const NATIVE_DOES_ANIM_DICT_EXIST: u64 = 0xF280_EAF2_AC80_BB34;
@@ -120,9 +120,6 @@ const NATIVE_REQUEST_ANIM_DICT: u64 = 0xCDE0_6B4B_579D_5D52;
 const NATIVE_HAS_ANIM_DICT_LOADED: u64 = 0xFF64_BF35_D800_9017;
 const NATIVE_PLAY_ENTITY_SCRIPTED_ANIM: u64 = 0xB818_030E_885E_113A;
 const NATIVE_STOP_ANIM_TASK: u64 = 0x2BF1_5FF5_6800_C95E;
-
-/// Verified RAGE skeleton bone ID for `SKEL_Spine3` (upper torso carry anchor).
-pub const BONE_SKEL_SPINE3: i32 = 0x60F2;
 
 /// Candidate GTA VI two-handed carry animations (probed via `DOES_ANIM_DICT_EXIST` before ever requesting).
 pub const CARRY_ANIM_CANDIDATES: [(&str, &str); 3] = [
@@ -675,12 +672,26 @@ pub fn play_complete_chime(g: &Game<'_>) {
 // Verified GTA VI 1.0.2.1 Prop Carry Attachment & Upper-Body Carry Animation Helpers
 // =================================================================================================
 
-pub fn get_ped_bone_index(g: &Game<'_>, ped: ScriptHandle, bone_id: i32) -> Option<i32> {
+/// Convert the RAGE9 skeleton hash to a live index, as in VIper Dual Wield.
+/// GTA V's 16-bit tag 0x60F2 is not a VI skeleton hash.
+pub fn carry_bone(me: &viper::Ped<'_>) -> Option<i32> {
+    use viper::native_mesh::{ped_skeleton, skeleton_bone_index};
+    use viper_rt::layout::game::native_mesh::BONE_SPINE3;
+    skeleton_bone_index(ped_skeleton(me), BONE_SPINE3)
+}
+
+pub fn carry_attached(g: &Game<'_>, prop: ScriptHandle, ped: ScriptHandle) -> Option<bool> {
     let mut a = Args::new();
-    a.handle(ped).i32(bone_id);
-    // SAFETY: PED::GET_PED_BONE_INDEX(Handle, i32) -> i32 (RVA 0x04BCBFF0)
-    let idx = unsafe { g.call_by_hash(NATIVE_GET_PED_BONE_INDEX, &a, 1) }?.i32();
-    (idx >= 0).then_some(idx)
+    a.handle(prop).handle(ped);
+    // SAFETY: ENTITY::IS_ENTITY_ATTACHED_TO_ENTITY(Handle, Handle) -> bool
+    Some(unsafe { g.call_by_hash(NATIVE_IS_ENTITY_ATTACHED_TO_ENTITY, &a, 1) }?.bool())
+}
+
+pub fn carry_visible(g: &Game<'_>, prop: ScriptHandle) -> Option<bool> {
+    let mut a = Args::new();
+    a.handle(prop);
+    // SAFETY: ENTITY::IS_ENTITY_VISIBLE(Handle) -> bool
+    Some(unsafe { g.call_by_hash(NATIVE_IS_ENTITY_VISIBLE, &a, 1) }?.bool())
 }
 
 pub fn set_entity_collision(g: &Game<'_>, entity: ScriptHandle, toggle: bool) {
@@ -713,11 +724,11 @@ pub fn attach_carry_prop(
     g: &Game<'_>,
     prop: ScriptHandle,
     ped: ScriptHandle,
+    bone_idx: i32,
     offset: (f32, f32, f32),
     rot_deg: (f32, f32, f32),
 ) -> bool {
     disable_carry_prop_collision(g, prop, ped);
-    let bone_idx = get_ped_bone_index(g, ped, BONE_SKEL_SPINE3).unwrap_or(0);
     let mut a = Args::new();
     // Verified 14-slot GTA VI 1.0.2.1 layout (`dual-wield`, `driveby-any-weapon`, `rusty-anchor-band`).
     a.handle(prop)
@@ -737,23 +748,11 @@ pub fn attach_carry_prop(
     ok
 }
 
-/// Detaches and deletes a carried prop cleanly so zero objects leak on fit, drop, car entry, or unload.
-pub fn detach_and_delete_prop(g: &Game<'_>, mut prop: ScriptHandle) {
+pub fn detach_prop(g: &Game<'_>, prop: ScriptHandle) {
     let mut det = Args::new();
     det.handle(prop).bool(false).bool(false);
     // SAFETY: ENTITY::DETACH_ENTITY (0x4071_352C_9B32_1629)
     let _ = unsafe { g.call_by_hash(NATIVE_DETACH_ENTITY, &det, 0) };
-
-    // Prefer SDK entity deletion when resolvable; also fall back to ENTITY::DELETE_ENTITY(&mut handle).
-    if let Ok(ent) = g.entity_from_handle(prop) {
-        if ent.delete().is_ok() {
-            return;
-        }
-    }
-    let mut del = Args::new();
-    del.ptr(&mut prop as *mut ScriptHandle);
-    // SAFETY: ENTITY::DELETE_ENTITY(*mut Handle) -> void (RVA 0x03C06FF0)
-    let _ = unsafe { g.call_by_hash(NATIVE_DELETE_ENTITY, &del, 0) };
 }
 
 /// Probes candidate carry anim dicts once via `DOES_ANIM_DICT_EXIST`; returns `(dict_hash, clip_hash)`

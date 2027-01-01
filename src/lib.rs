@@ -1,4 +1,4 @@
-//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.1-beta.1):
+//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.1-beta.2):
 //! Hands-on FiveM-inspired vehicle mechanic mod for GTA VI `1.0.2.1`.
 //!
 //! Park any vehicle (right outside any of Leonida's 32 Pay 'n' Spray & Auto Shops or anywhere),
@@ -17,6 +17,7 @@
 
 extern crate alloc;
 
+mod carry;
 mod core_logic;
 mod natives;
 
@@ -39,7 +40,7 @@ use crate::core_logic::{
     evaluate_vehicle_mechanic_gate, format_distance_m, EdgeLatch, MenuEdge, MenuWatch, format_progress_bar,
     garages_sorted_by_distance, group_custom_slots, is_standing_at_front_hood, nearest_garage,
     prompts_for_zone, resolve_closest_zone, should_clear_tasks_on_cancel,
-    vehicle_ready_for_mechanic, CareerStats, CarryPropSpec, DetachedParts, DoorSlot, DutyGate,
+    vehicle_ready_for_mechanic, CareerStats, DetachedParts, DoorSlot, DutyGate,
     JobTier, MechanicConfig, MechanicOp, Pt3, SurgicalRestorePlan, TuneStage, VehicleDiagnostics,
     VehiclePartZone, WheelSlot, WindowSlot, WorkOrderProgress, ZoneHit, ZonePrompts,
     GARAGE_AUTO_OFF_DUTY_RADIUS_M, HOOD_OPEN_THRESHOLD, MAX_WORK_VEHICLE_SPEED_MPS,
@@ -99,9 +100,6 @@ const PAGE_GARAGES: u32 = 11;
 const PAGE_BONE_PICKER: u32 = 12;
 const PAGE_ALL_CUSTOM_ITEMS: u32 = 13;
 
-/// Maximum time (ms) to wait for a carry prop model to stream before falling back gracefully.
-const PROP_STREAM_TIMEOUT_MS: u64 = 2_500;
-
 // Curated step presets for cycling menu rows (synced with launcher UI sliders).
 const DURATION_STEPS_MS: [u32; 8] = [500, 1000, 1500, 2000, 2500, 3500, 5000, 7500];
 const RADIUS_STEPS_M: [f32; 7] = [1.6, 2.0, 2.4, 2.6, 3.0, 3.8, 4.8];
@@ -153,11 +151,7 @@ struct CarriedPart {
     /// or walk back to the car to re-mount!).
     is_removed_scrap: bool,
     label: String,
-    prop_spec: CarryPropSpec,
-    /// Attached 3D GTA VI object handle once streamed & spawned.
-    prop_handle: Option<ScriptHandle>,
-    streaming_started_ms: u64,
-    prop_spawn_done: bool,
+    visual: carry::Visual,
     anim_started: bool,
     subtitle: Option<Subtitle>,
 }
@@ -476,72 +470,21 @@ fn snapshot_tracked(
 
 /// Detaches & deletes any active carried prop, stops ONLY the secondary carry anim (safe even when
 /// seated in a vehicle!), and clears carry HUD state.
-fn clear_carried_part(g: &Game<'_>, st: &mut ModState, reason: Option<&str>) {
+fn clear_carried_part(g: &Game<'_>, st: &mut ModState, reason: &str, notice: Option<&str>) {
     st.carry_prompt_action = None;
     let dict_clip = st.carry_anim_dict_clip;
-    if let Some(c) = st.carried.take() {
+    if let Some(mut c) = st.carried.take() {
         if let Some(sub) = c.subtitle {
             g.remove_subtitle(sub);
         }
-        if let Some(prop_h) = c.prop_handle {
-            natives::detach_and_delete_prop(g, prop_h);
-        }
+        c.visual.clear(g, reason);
         if c.anim_started {
             natives::stop_carry_anim(g, dict_clip);
         }
-        if let Some(msg) = reason {
+        if let Some(msg) = notice {
             let _ = g.notify(msg);
         }
     }
-}
-
-/// Attempts to spawn & attach the carried prop model to the player's torso (`SKEL_SPINE3`).
-/// Returns `true` once attached (or when streaming times out cleanly after `PROP_STREAM_TIMEOUT_MS`).
-fn try_attach_carried_prop(g: &Game<'_>, c: &mut CarriedPart, now: u64) -> bool {
-    if c.prop_spawn_done {
-        return true;
-    }
-    let model = Model::from_hash(c.prop_spec.model_hash);
-    let loaded = g.request_model(model).unwrap_or(false);
-    if !loaded {
-        if now.saturating_sub(c.streaming_started_ms) >= PROP_STREAM_TIMEOUT_MS {
-            c.prop_spawn_done = true; // Graceful timeout: player can still walk up & fit the part!
-            return true;
-        }
-        return false;
-    }
-    let Ok(me) = g.player() else { return false };
-    let Ok(ped_h) = me.entity().handle() else {
-        return false;
-    };
-    let Ok(pos) = me.position() else { return false };
-    let heading = me.heading().unwrap_or(0.0);
-    if let Ok(obj) = g.spawn_object(model, pos, heading) {
-        if let Ok(obj_h) = obj.entity().handle() {
-            let attached = natives::attach_carry_prop(
-                g,
-                obj_h,
-                ped_h,
-                c.prop_spec.offset,
-                c.prop_spec.rot_deg,
-            );
-            viper::log!(
-                "interactive-mechanic: spawned carry prop '{}' (0x{:016X}) attached={}",
-                c.prop_spec.prop_name,
-                c.prop_spec.model_hash,
-                attached
-            );
-            c.prop_handle = Some(obj_h);
-        }
-    } else {
-        viper::log!(
-            "interactive-mechanic: carry prop '{}' (0x{:016X}) spawn fallback (still fittable)",
-            c.prop_spec.prop_name,
-            c.prop_spec.model_hash
-        );
-    }
-    c.prop_spawn_done = true;
-    true
 }
 
 /// Puts a real 3D GTA VI car-part prop into the player's hands so they walk up to the matching
@@ -555,16 +498,7 @@ fn start_carrying_part(
 ) -> Result<()> {
     let veh_h = veh.handle()?;
     let (prop_spec, target_zone) = carry_spec_for_op(op);
-    let fit_op = if is_removed_scrap {
-        match op {
-            MechanicOp::DetachDoor(slot) => Some(MechanicOp::InstallDoor(slot)),
-            MechanicOp::RemoveTyre(slot) => Some(MechanicOp::MountTyre(slot)),
-            MechanicOp::RemoveWindow(slot) => Some(MechanicOp::InstallWindow(slot)),
-            _ => None,
-        }
-    } else {
-        Some(op)
-    };
+    let fit_op = if is_removed_scrap { removed_part_fit(op) } else { Some(op) };
     let label = carry_part_label(op);
     let now = g.now_ms();
 
@@ -588,7 +522,7 @@ fn start_carrying_part(
 
     {
         let mut st = state.borrow_mut();
-        clear_carried_part(g, &mut st, None);
+        clear_carried_part(g, &mut st, "replaced", None);
         withdraw_all_prompts(g, &mut st);
     }
 
@@ -598,15 +532,12 @@ fn start_carrying_part(
         fit_op,
         is_removed_scrap,
         label: label.clone(),
-        prop_spec,
-        prop_handle: None,
-        streaming_started_ms: now,
-        prop_spawn_done: false,
+        visual: carry::Visual::request(prop_spec, now),
         anim_started: false,
         subtitle: None,
     };
 
-    let _ = try_attach_carried_prop(g, &mut carried, now);
+    carried.visual.tick(g, now);
     if play_anims {
         if let Some((dh, ch)) = anim_dc {
             if natives::try_play_carry_anim(g, dh, ch) {
@@ -761,7 +692,7 @@ fn toggle_mechanic_duty(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> bool {
         let mut st = state.borrow_mut();
         st.on_duty = false;
         st.seen_vehicle = None;
-        clear_carried_part(g, &mut st, None);
+        clear_carried_part(g, &mut st, "off duty", None);
         cancel_active_job(g, &mut st, None, in_car);
         withdraw_all_prompts(g, &mut st);
         drop(st);
@@ -815,7 +746,7 @@ fn teleport_to_garage(g: &Game<'_>, state: &Rc<RefCell<ModState>>, idx: usize) {
     {
         let mut st = state.borrow_mut();
         st.seen_vehicle = None;
-        clear_carried_part(g, &mut st, None);
+        clear_carried_part(g, &mut st, "garage teleport", None);
         withdraw_all_prompts(g, &mut st);
         cancel_active_job(g, &mut st, None, in_car.is_some());
     }
@@ -939,6 +870,19 @@ fn check_and_charge_cost(g: &Game<'_>, cfg: &MechanicConfig, op: MechanicOp) -> 
     Ok(cost)
 }
 
+/// Map a removal to its inverse without starting a second carry on refit.
+fn removed_part_fit(op: MechanicOp) -> Option<MechanicOp> {
+    match op {
+        MechanicOp::DetachDoor(slot) => Some(MechanicOp::InstallDoor(slot)),
+        MechanicOp::RemoveTyre(slot) => Some(MechanicOp::MountTyre(slot)),
+        MechanicOp::RemoveWindow(slot) => Some(MechanicOp::InstallWindow(slot)),
+        MechanicOp::ToggleCustomItem { hash, install: false } => {
+            Some(MechanicOp::ToggleCustomItem { hash, install: true })
+        }
+        _ => None,
+    }
+}
+
 /// Applies the actual GTA VI native mutation for `op` on `veh`.
 fn execute_op_now(
     g: &Game<'_>,
@@ -992,9 +936,6 @@ fn execute_op_now(
                 st.career.parts_removed = st.career.parts_removed.saturating_add(1);
                 st.save_career(g);
             }
-            if cfg.carry_props && !cfg.drop_removed_panels && !player_in_vehicle(g) {
-                let _ = start_carrying_part(g, state, &veh, op, true);
-            }
         }
         MechanicOp::InstallDoor(slot) => {
             let plan = SurgicalRestorePlan::for_single_door_install(&before, slot);
@@ -1022,9 +963,6 @@ fn execute_op_now(
                 st.tracked_mut(h).mark_tyre_removed(slot);
                 st.career.parts_removed = st.career.parts_removed.saturating_add(1);
                 st.save_career(g);
-            }
-            if cfg.carry_props && !player_in_vehicle(g) {
-                let _ = start_carrying_part(g, state, &veh, op, true);
             }
         }
         MechanicOp::MountTyre(slot) => {
@@ -1175,6 +1113,10 @@ fn execute_op_now(
             viper::log!(
                 "interactive-mechanic: custom_item {hash:#010X} install={install} native_ok={ok} installed: {before_inst} -> {after_inst}"
             );
+            if !install && (!ok || !before_inst || after_inst) {
+                viper::log!("carry: skipped unconfirmed custom item removal {hash:#010X}");
+                return Err(Error::Refused("custom item removal"));
+            }
             let mut st = state.borrow_mut();
             if install {
                 st.career.parts_installed = st.career.parts_installed.saturating_add(1);
@@ -1182,6 +1124,17 @@ fn execute_op_now(
                 st.career.parts_removed = st.career.parts_removed.saturating_add(1);
             }
             st.save_career(g);
+        }
+    }
+
+    if removed_part_fit(op).is_some() {
+        let on_foot = !player_in_vehicle(g);
+        let dropped = matches!(op, MechanicOp::DetachDoor(_)) && cfg.drop_removed_panels;
+        viper::log!("carry: part removed {op:?} enabled={} dropped={dropped} on_foot={on_foot}", cfg.carry_props);
+        if cfg.carry_props && !dropped && on_foot {
+            if let Err(e) = start_carrying_part(g, state, &veh, op, true) {
+                viper::log!("carry: start failed {e:?}");
+            }
         }
     }
 
@@ -1622,7 +1575,7 @@ fn mechanic_heartbeat_inner(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Resu
             st.seen_vehicle = None;
             st.hood_notified_veh = None;
             if st.carried.is_some() {
-                clear_carried_part(g, &mut st, None);
+                clear_carried_part(g, &mut st, if in_car { "vehicle entry" } else { "death" }, None);
             }
             if st.proximity.is_some() {
                 withdraw_all_prompts(g, &mut st);
@@ -1658,7 +1611,7 @@ fn mechanic_heartbeat_inner(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Resu
     if teleported {
         let mut st = state.borrow_mut();
         if st.carried.is_some() {
-            clear_carried_part(g, &mut st, None);
+            clear_carried_part(g, &mut st, "teleport", None);
         }
         if st.proximity.is_some() {
             withdraw_all_prompts(g, &mut st);
@@ -1764,7 +1717,7 @@ fn mechanic_heartbeat_inner(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Resu
             let play_anims = st.cfg.play_animations;
             let radius = st.cfg.prompt_radius_m;
             if let Some(c) = st.carried.as_mut() {
-                let _ = try_attach_carried_prop(g, c, now);
+                c.visual.tick(g, now);
                 (
                     c.target_veh,
                     c.target_zone,
@@ -1793,7 +1746,7 @@ fn mechanic_heartbeat_inner(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Resu
 
         let Some(veh) = g.vehicle_from_handle(target_veh_h) else {
             let mut st = state.borrow_mut();
-            clear_carried_part(g, &mut st, Some("Mechanic: Vehicle gone — dropped carried part."));
+            clear_carried_part(g, &mut st, "vehicle gone", Some("Mechanic: Vehicle gone — dropped carried part."));
             withdraw_all_prompts(g, &mut st);
             return Ok(Flow::Continue);
         };
@@ -3361,7 +3314,7 @@ impl MenuHandler for MechanicMenu {
                         let mut st = self.state.borrow_mut();
                         st.cfg.carry_props = on;
                         if !on {
-                            clear_carried_part(g, &mut st, None);
+                            clear_carried_part(g, &mut st, "carry disabled", None);
                         }
                         st.save_settings(g);
                     }
@@ -3430,7 +3383,7 @@ impl MenuHandler for MechanicMenu {
                         match act {
                             Some(MainRowAction::DropCarried) => {
                                 let mut st = self.state.borrow_mut();
-                                clear_carried_part(g, &mut st, Some("Dropped carried part."));
+                                clear_carried_part(g, &mut st, "drop", Some("Dropped carried part."));
                                 withdraw_all_prompts(g, &mut st);
                                 drop(st);
                                 m.close();
@@ -3463,7 +3416,7 @@ impl MenuHandler for MechanicMenu {
                                     let mut st = self.state.borrow_mut();
                                     st.on_duty = false;
                                     st.seen_vehicle = None;
-                                    clear_carried_part(g, &mut st, None);
+                                    clear_carried_part(g, &mut st, "reset", None);
                                     cancel_active_job(g, &mut st, None, in_car);
                                     withdraw_all_prompts(g, &mut st);
                                 }
@@ -3911,7 +3864,7 @@ fn register(m: &mut Mod) {
                 if let Some(id) = st.heartbeat.take() {
                     g.cancel(id);
                 }
-                clear_carried_part(g, &mut st, None);
+                clear_carried_part(g, &mut st, "unload", None);
                 cancel_active_job(g, &mut st, None, in_car);
                 withdraw_all_prompts(g, &mut st);
                 remove_garage_blip(g, &mut st);
@@ -3950,7 +3903,7 @@ fn register(m: &mut Mod) {
                 };
                 if me.vehicle().ok().flatten().is_some() {
                     let mut st = st_p.borrow_mut();
-                    clear_carried_part(g, &mut st, None);
+                    clear_carried_part(g, &mut st, "vehicle entry", None);
                     withdraw_all_prompts(g, &mut st);
                     return Ok(());
                 }
@@ -3968,13 +3921,13 @@ fn register(m: &mut Mod) {
                     match act {
                         CarryPromptAction::SetDownScrap => {
                             let mut st = st_p.borrow_mut();
-                            clear_carried_part(g, &mut st, Some(&format!("Set down {lbl}.")));
+                            clear_carried_part(g, &mut st, "set down", Some(&format!("Set down {lbl}.")));
                             withdraw_all_prompts(g, &mut st);
                         }
                         CarryPromptAction::FitAtBone => {
                             {
                                 let mut st = st_p.borrow_mut();
-                                clear_carried_part(g, &mut st, None);
+                                clear_carried_part(g, &mut st, "fit", None);
                                 withdraw_all_prompts(g, &mut st);
                             }
                             if let (Some(op), Some(veh)) = (fit_op, g.vehicle_from_handle(veh_h)) {
@@ -4025,7 +3978,7 @@ fn register(m: &mut Mod) {
         m.action("drop_carried_part", Key::None, move |g| {
             let mut st = st_drop.borrow_mut();
             if st.carried.is_some() {
-                clear_carried_part(g, &mut st, Some("Dropped carried part."));
+                clear_carried_part(g, &mut st, "drop", Some("Dropped carried part."));
                 withdraw_all_prompts(g, &mut st);
             }
             Ok(())
@@ -4087,7 +4040,7 @@ fn register(m: &mut Mod) {
                 let mut st = st_u.borrow_mut();
                 st.on_duty = false;
                 st.seen_vehicle = None;
-                clear_carried_part(g, &mut st, None);
+                clear_carried_part(g, &mut st, "reset", None);
                 cancel_active_job(g, &mut st, None, in_car);
                 withdraw_all_prompts(g, &mut st);
             }
@@ -4220,7 +4173,7 @@ fn register(m: &mut Mod) {
             move |g, _args| {
                 let mut st = st_cmd.borrow_mut();
                 if st.carried.is_some() {
-                    clear_carried_part(g, &mut st, Some("Dropped carried part."));
+                    clear_carried_part(g, &mut st, "drop", Some("Dropped carried part."));
                     withdraw_all_prompts(g, &mut st);
                     Ok(Args(vec![Value::Str(String::from("dropped"))]))
                 } else {
@@ -4241,7 +4194,7 @@ fn register(m: &mut Mod) {
                     let mut st = st_cmd.borrow_mut();
                     st.on_duty = false;
                     st.seen_vehicle = None;
-                    clear_carried_part(g, &mut st, None);
+                    clear_carried_part(g, &mut st, "reset", None);
                     cancel_active_job(g, &mut st, None, in_car);
                     withdraw_all_prompts(g, &mut st);
                 }
@@ -4261,6 +4214,21 @@ fn register(m: &mut Mod) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_carries_the_matching_refit_only() {
+        use MechanicOp::*;
+        for (remove, fit) in [
+            (DetachDoor(DoorSlot::Hood), InstallDoor(DoorSlot::Hood)),
+            (RemoveTyre(WheelSlot::FrontLeft), MountTyre(WheelSlot::FrontLeft)),
+            (RemoveWindow(WindowSlot::RearLeft), InstallWindow(WindowSlot::RearLeft)),
+            (ToggleCustomItem { hash: 42, install: false }, ToggleCustomItem { hash: 42, install: true }),
+        ] {
+            assert_eq!(removed_part_fit(remove), Some(fit));
+            assert_eq!(removed_part_fit(fit), None);
+            assert_eq!(carry_spec_for_op(remove), carry_spec_for_op(fit));
+        }
+    }
 
     #[test]
     fn default_config_matches_ui_defaults() {
