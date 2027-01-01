@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.1.0-beta.4
+
+- **NEW — Hood-Up Auto-Mechanic Mode (ON by default, FiveM `jg-mechanic` / `jim-mechanic` style!)**:
+  - Simply park any car, step out on foot, walk to the **front hood**, and press **`[E]` / `D-Pad Right`** (`Pop Hood (Start Mechanic Work)`) — OR lift the hood via VIper Trainer / any mod!
+  - The moment a stopped vehicle's hood is lifted (`GET_VEHICLE_DOOR_ANGLE_RATIO(veh, 4) > 0.15`) or detached, **Mechanic Mode activates automatically** for that vehicle — walk around its doors, trunk, engine bay, wheels, and exhaust to disassemble, repair, or upgrade!
+  - Walking past the driver/passenger doors with the hood closed NEVER shows mechanic prompts, so normal getting in/out of cars is 100% undisturbed.
+  - Close the hood (`[E] / D-Pad Right` at the hood -> `Close Hood (Finish Mechanic Work)`) or enter any vehicle to cleanly exit Mechanic Mode with zero prompts and zero background overhead.
+- **Zero-Menu-Hunting Garage Arrival Toast & Updated Defaults**:
+  - Confirmed `Pay 'n' Spray - Grayson` (`-5746.9, 6637.1, 14.7`, 1.8m from player log) and all 32 Leonida Pay 'n' Spray & Auto Shops are covered; driving/walking into any garage now shows a one-time welcome hint explaining how to pop the hood or clock On Duty.
+  - `Garage Only Mode` now defaults to `OFF` so Hood-Up Mechanic Mode works seamlessly anywhere you pop a hood (toggle `Garage Only Mode` ON in Workshop Settings or Launcher UI if you want repairs restricted strictly to the 32 Leonida Mechanic Garages).
+  - Keeps ALL `beta3` vehicle-spawn and seated-driver safety invariants intact (`1.0 s` settle grace, stationary `< 0.8 m/s` gate, zero native calls while driving/spawning, never calls `CLEAR_PED_TASKS` while seated).
+
 ## v0.1.0-beta.3
 
 - **CRITICAL FIX — Eliminated Spawn-Into-Vehicle Control Lockout**:

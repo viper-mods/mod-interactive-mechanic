@@ -33,6 +33,10 @@ pub const MAX_WORK_VEHICLE_SPEED_MPS: f32 = 0.8;
 /// Persistent user workshop settings (synced with `viper_interactive_mechanic.ui.html`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MechanicConfig {
+    /// ON by default: lifting any stopped vehicle's hood (or detaching it) automatically activates
+    /// Mechanic Mode for that vehicle without needing to open the menu first.
+    pub hood_auto_mode: bool,
+    /// When true, restricts mechanic work (including Hood-Up Mode) to the 32 Leonida Mechanic Garages.
     pub garage_only: bool,
     pub show_garage_blips: bool,
     pub enabled: bool,
@@ -47,7 +51,8 @@ pub struct MechanicConfig {
 impl Default for MechanicConfig {
     fn default() -> Self {
         Self {
-            garage_only: true,
+            hood_auto_mode: true,
+            garage_only: false,
             show_garage_blips: true,
             enabled: true,
             work_duration_ms: WORK_DURATION_DEFAULT_MS,
@@ -57,6 +62,61 @@ impl Default for MechanicConfig {
             drop_removed_panels: false,
             play_animations: false,
         }
+    }
+}
+
+/// Hood angle ratio threshold above which a vehicle's hood is considered open (`DOOR_HOOD = 4`).
+pub const HOOD_OPEN_THRESHOLD: f32 = 0.15;
+
+/// Pure check: is the player standing right in front of the vehicle's hood (and NOT by the side
+/// doors, where they're simply entering/exiting the car)? Uses pure vehicle local-space projection
+/// so ZERO extra raw bone natives are needed while the hood is closed!
+pub fn is_standing_at_front_hood(
+    player_pos: Pt3,
+    veh_pos: Pt3,
+    veh_basis: [Pt3; 3],
+    max_dist_m: f32,
+) -> bool {
+    let rel = player_pos.sub(veh_pos);
+    let local_x = rel.dot(veh_basis[0]); // right (+X) / left (-X)
+    let local_y = rel.dot(veh_basis[1]); // forward (+Y) / rear (-Y)
+    let local_z = rel.dot(veh_basis[2]); // up (+Z)
+    // Must be in front of the windshield/front axle and aligned with the hood width,
+    // never on the side doors (`local_y ~ 0.15, |local_x| > 1.1`).
+    if local_y < 1.05 || local_x.abs() > 1.45 || local_z.abs() > 1.8 {
+        return false;
+    }
+    let hood_nose = veh_pos
+        .add(veh_basis[1].scale(2.25))
+        .add(veh_basis[2].scale(0.2));
+    player_pos.dist(hood_nose) <= max_dist_m.clamp(1.6, 3.2)
+}
+
+/// Evaluates whether Mechanic Mode is active for a specific vehicle right now:
+/// - Either explicitly clocked `on_duty` (respecting `garage_only`), OR
+/// - `hood_auto_mode` is enabled AND the vehicle's hood is open (`> 0.15`) or removed/broken
+///   (also respecting `garage_only`).
+pub fn evaluate_vehicle_mechanic_gate(
+    on_duty: bool,
+    hood_auto_mode: bool,
+    garage_only: bool,
+    hood_open_or_missing: bool,
+    player_pos: Pt3,
+) -> DutyGate {
+    if garage_only {
+        let (idx, g, dist) = nearest_garage(player_pos);
+        if dist > GARAGE_WORK_RADIUS_M {
+            return DutyGate::OutsideGarage {
+                nearest_idx: idx,
+                nearest_name: g.name,
+                dist_m: dist,
+            };
+        }
+    }
+    if on_duty || (hood_auto_mode && hood_open_or_missing) {
+        DutyGate::Allowed
+    } else {
+        DutyGate::OffDuty
     }
 }
 
@@ -200,6 +260,7 @@ pub enum DutyGate {
 /// Pure FiveM-style duty & garage gate:
 /// - Always requires `on_duty == true` (zero background activity when Off Duty!).
 /// - When `garage_only == true` (default), also requires standing inside a Mechanic Garage bay.
+#[cfg(test)]
 pub fn evaluate_duty_gate(on_duty: bool, garage_only: bool, player_pos: Pt3) -> DutyGate {
     if !on_duty {
         return DutyGate::OffDuty;
@@ -275,6 +336,14 @@ impl Pt3 {
 
     pub fn add(self, o: Self) -> Self {
         Self::new(self.x + o.x, self.y + o.y, self.z + o.z)
+    }
+
+    pub fn sub(self, o: Self) -> Self {
+        Self::new(self.x - o.x, self.y - o.y, self.z - o.z)
+    }
+
+    pub fn dot(self, o: Self) -> f32 {
+        self.x * o.x + self.y * o.y + self.z * o.z
     }
 
     pub fn scale(self, s: f32) -> Self {
@@ -956,7 +1025,7 @@ pub fn prompts_for_zone(zone: VehiclePartZone, diag: &VehicleDiagnostics) -> Zon
                 }
             } else {
                 ZonePrompts {
-                    primary_label: String::from("Close Hood"),
+                    primary_label: String::from("Close Hood (Finish Mechanic Work)"),
                     primary_op: MechanicOp::CloseDoor(hood),
                     secondary_label: Some(String::from("Detach Hood")),
                     secondary_op: Some(MechanicOp::DetachDoor(hood)),
@@ -1818,5 +1887,83 @@ mod tests {
         assert!(sorted[0].2 < 0.01);
         assert_eq!(format_distance_m(18.2), "18m");
         assert_eq!(format_distance_m(1450.0), "1.5km");
+    }
+
+    #[test]
+    fn grayson_pay_n_spray_matches_player_reported_coordinates() {
+        // Exact player log coordinates at Pay 'n' Spray - Grayson: (-5747.3, 6638.9, 14.7)
+        let hit = active_garage(Pt3::new(-5747.3, 6638.9, 14.7))
+            .expect("Grayson Pay 'n' Spray must match player coordinates");
+        assert_eq!(hit.1.name, "Pay 'n' Spray - Grayson");
+        assert!(hit.2 < 2.5, "expected < 2.5m from Grayson shop, got {}", hit.2);
+    }
+
+    #[test]
+    fn hood_up_auto_mechanic_mode_activates_when_hood_is_open_and_yields_when_closed() {
+        let street = Pt3::new(0.0, 0.0, 5.0);
+        // Off duty + hood closed -> OffDuty (no prompts/work)
+        assert_eq!(
+            evaluate_vehicle_mechanic_gate(false, true, false, false, street),
+            DutyGate::OffDuty
+        );
+        // Off duty + hood_auto_mode ON + hood open -> Allowed automatically!
+        assert_eq!(
+            evaluate_vehicle_mechanic_gate(false, true, false, true, street),
+            DutyGate::Allowed
+        );
+        // Garage Only ON + street + hood open -> OutsideGarage
+        assert!(matches!(
+            evaluate_vehicle_mechanic_gate(false, true, true, true, street),
+            DutyGate::OutsideGarage { .. }
+        ));
+        // Garage Only ON + inside Grayson Pay 'n' Spray + hood open -> Allowed!
+        assert_eq!(
+            evaluate_vehicle_mechanic_gate(
+                false,
+                true,
+                true,
+                true,
+                Pt3::new(-5747.3, 6638.9, 14.7)
+            ),
+            DutyGate::Allowed
+        );
+    }
+
+    #[test]
+    fn front_hood_proximity_matches_nose_and_ignores_side_doors() {
+        let basis = unit_basis();
+        // Standing right in front of hood -> true
+        assert!(is_standing_at_front_hood(
+            Pt3::new(0.0, 2.4, 0.0),
+            Pt3::ZERO,
+            basis,
+            2.6
+        ));
+        assert!(is_standing_at_front_hood(
+            Pt3::new(-0.7, 2.1, 0.0),
+            Pt3::ZERO,
+            basis,
+            2.6
+        ));
+        // Standing at driver or passenger door -> false (never triggers when getting in/out of car!)
+        assert!(!is_standing_at_front_hood(
+            Pt3::new(-1.3, 0.2, 0.0),
+            Pt3::ZERO,
+            basis,
+            2.6
+        ));
+        assert!(!is_standing_at_front_hood(
+            Pt3::new(1.3, 0.2, 0.0),
+            Pt3::ZERO,
+            basis,
+            2.6
+        ));
+        // Standing behind trunk -> false
+        assert!(!is_standing_at_front_hood(
+            Pt3::new(0.0, -2.5, 0.0),
+            Pt3::ZERO,
+            basis,
+            2.6
+        ));
     }
 }

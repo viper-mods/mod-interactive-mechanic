@@ -1,14 +1,15 @@
-//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.0-beta.3):
+//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.0-beta.4):
 //! Hands-on FiveM-inspired vehicle mechanic mod for GTA VI `1.0.2.1`.
 //!
-//! Drive or teleport to any of Leonida's 32 verified Pay 'n' Spray & Auto Shops, clock On Duty,
-//! and walk around any parked vehicle on foot to inspect and work on exact physical parts by
-//! GTA VI skeleton bone proximity (Engine Bay, Doors, Hood, Trunk, Wheels/Tires, Windows, Exhaust):
-//! physically detach and bolt on brand-new individual panels with surgical state preservation,
-//! unbolt/mount individual tires or upgrade to bulletproof tires, rebuild smoking engines, tune
-//! ECU stages, install/remove live native vehicle custom parts right outside the car, wash &
-//! respray, and complete paid Customer Work Orders with live checklists, map blips, and
-//! persistent Career Ranks. Zero background vehicle activity when Off Duty or inside any vehicle.
+//! Park any vehicle, step out on foot, and lift the hood (`[E]` / `D-Pad Right` at the front hood,
+//! or pop the hood via VIper Trainer / any mod) to activate **Hood-Up Auto-Mechanic Mode**
+//! automatically! Walk around the car by GTA VI skeleton bone proximity (Engine Bay, Hood, Doors,
+//! Trunk, Wheels/Tires, Windows, Exhaust) to physically detach and bolt on brand-new individual
+//! panels with surgical state preservation, unbolt/mount individual tires or upgrade to bulletproof
+//! tires, rebuild smoking engines, tune ECU stages, install/remove live native vehicle custom parts
+//! right outside the car, wash & respray, and complete paid Customer Work Orders across all 32
+//! verified Leonida Pay 'n' Spray & Auto Shops. Close the hood or enter any vehicle to exit cleanly
+//! with zero prompts and zero background native calls while driving or spawning vehicles.
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(test, allow(dead_code))]
@@ -28,18 +29,19 @@ use core::cell::RefCell;
 use viper::button_prompt::ButtonPrompt;
 use viper::menu::{Event, Menu, MenuHandler, Page, Row};
 use viper::{
-    Args, Blip, BlipType, Error, Flow, Game, Item, Key, Mod, Model, PadButton, Result,
+    Args, Blip, BlipType, Door, Error, Flow, Game, Item, Key, Mod, Model, PadButton, Result,
     ScriptHandle, Subtitle, TaskId, Value, Vec3, Vehicle,
 };
 
 use crate::core_logic::{
-    active_garage, bounded_crouch_ms, evaluate_duty_gate, format_distance_m, format_progress_bar,
-    garages_sorted_by_distance, group_custom_slots, nearest_garage, prompts_for_zone,
-    resolve_closest_zone, should_clear_tasks_on_cancel, vehicle_ready_for_mechanic, CareerStats,
-    DoorSlot, DutyGate, JobTier, MechanicConfig, MechanicOp, Pt3, SurgicalRestorePlan, TuneStage,
-    VehicleDiagnostics, WheelSlot, WindowSlot, WorkOrderProgress, ZoneHit, ZonePrompts,
-    GARAGE_AUTO_OFF_DUTY_RADIUS_M, MAX_WORK_VEHICLE_SPEED_MPS, MECHANIC_GARAGES,
-    PROMPT_RADIUS_DEFAULT_M, RESPRAY_PRESETS, TUNE_STAGES, WORK_DURATION_DEFAULT_MS,
+    active_garage, bounded_crouch_ms, evaluate_vehicle_mechanic_gate, format_distance_m,
+    format_progress_bar, garages_sorted_by_distance, group_custom_slots, is_standing_at_front_hood,
+    nearest_garage, prompts_for_zone, resolve_closest_zone, should_clear_tasks_on_cancel,
+    vehicle_ready_for_mechanic, CareerStats, DoorSlot, DutyGate, JobTier, MechanicConfig,
+    MechanicOp, Pt3, SurgicalRestorePlan, TuneStage, VehicleDiagnostics, WheelSlot, WindowSlot,
+    WorkOrderProgress, ZoneHit, ZonePrompts, GARAGE_AUTO_OFF_DUTY_RADIUS_M, HOOD_OPEN_THRESHOLD,
+    MAX_WORK_VEHICLE_SPEED_MPS, MECHANIC_GARAGES, PROMPT_RADIUS_DEFAULT_M, RESPRAY_PRESETS,
+    TUNE_STAGES, WORK_DURATION_DEFAULT_MS,
 };
 
 #[cfg(not(test))]
@@ -48,6 +50,7 @@ viper::register!(register);
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // Persistent `[mod]` settings keys (synced with `viper_interactive_mechanic.ui.html`).
+const KEY_HOOD_AUTO_MODE: &str = "hood_auto_mode";
 const KEY_GARAGE_ONLY: &str = "garage_only";
 const KEY_SHOW_GARAGE_BLIPS: &str = "show_garage_blips";
 const KEY_ENABLED: &str = "enabled";
@@ -156,6 +159,10 @@ struct ModState {
     last_in_vehicle_ms: u64,
     /// `(veh_handle, first_seen_ms)` — ensures brand-new spawned cars settle >= 1s before any native runs.
     seen_vehicle: Option<(ScriptHandle, u64)>,
+    /// Last vehicle handle for which we showed the "Hood Up — Mechanic Mode Active!" toast.
+    hood_notified_veh: Option<ScriptHandle>,
+    /// Last Mechanic Garage index for which we showed the one-time arrival hint toast.
+    last_announced_garage: Option<usize>,
     career: CareerStats,
     career_loaded: bool,
     heartbeat: Option<TaskId>,
@@ -186,6 +193,8 @@ impl ModState {
             last_blip_check_ms: 0,
             last_in_vehicle_ms: 0,
             seen_vehicle: None,
+            hood_notified_veh: None,
+            last_announced_garage: None,
             career: CareerStats::default(),
             career_loaded: false,
             heartbeat: None,
@@ -226,6 +235,7 @@ impl ModState {
 
     fn save_settings(&self, g: &Game<'_>) {
         let s = g.settings();
+        let _ = s.set(KEY_HOOD_AUTO_MODE, self.cfg.hood_auto_mode);
         let _ = s.set(KEY_GARAGE_ONLY, self.cfg.garage_only);
         let _ = s.set(KEY_SHOW_GARAGE_BLIPS, self.cfg.show_garage_blips);
         let _ = s.set(KEY_ENABLED, self.cfg.enabled);
@@ -291,32 +301,59 @@ fn player_in_vehicle(g: &Game<'_>) -> bool {
         .is_some_and(|p| p.vehicle().ok().flatten().is_some())
 }
 
-/// Enforces FiveM-style On-Duty + Garage Only gate; guides the player with a GPS waypoint if blocked.
-fn ensure_duty_allowed(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> bool {
+/// Fast read-only check: is this vehicle's hood (door 4) open (`> 0.15`) or detached/broken?
+fn hood_is_open_or_missing(g: &Game<'_>, veh: &Vehicle<'_>) -> bool {
+    if veh.door_open_ratio(Door::Hood).unwrap_or(0.0) > HOOD_OPEN_THRESHOLD {
+        return true;
+    }
+    veh.handle()
+        .ok()
+        .is_some_and(|h| natives::is_door_broken(g, h, DoorSlot::Hood))
+}
+
+/// Checks whether mechanic work (`op`) on `veh` is permitted right now:
+/// - Opening/closing the hood itself is always allowed (respecting `garage_only` if enabled),
+///   because popping the hood IS how you activate Hood-Up Auto-Mechanic Mode!
+/// - All other work is allowed when `on_duty` OR (`hood_auto_mode` && hood is open/missing),
+///   respecting `garage_only` if enabled.
+fn ensure_vehicle_work_allowed(
+    g: &Game<'_>,
+    state: &Rc<RefCell<ModState>>,
+    veh: &Vehicle<'_>,
+    op: MechanicOp,
+) -> bool {
     let Ok(me) = g.player() else {
         return false;
     };
     let Ok(pos) = me.position() else {
         return false;
     };
-    let (on_duty, garage_only) = {
+    let p3 = to_pt3(pos);
+    let (on_duty, hood_auto_mode, garage_only) = {
         let st = state.borrow();
-        (st.on_duty, st.cfg.garage_only)
+        (st.on_duty, st.cfg.hood_auto_mode, st.cfg.garage_only)
     };
-    match evaluate_duty_gate(on_duty, garage_only, to_pt3(pos)) {
+    let is_hood_toggle = matches!(
+        op,
+        MechanicOp::OpenDoor(DoorSlot::Hood) | MechanicOp::CloseDoor(DoorSlot::Hood)
+    );
+    let hood_ready = is_hood_toggle || (hood_auto_mode && hood_is_open_or_missing(g, veh));
+    match evaluate_vehicle_mechanic_gate(
+        on_duty || is_hood_toggle,
+        hood_auto_mode,
+        garage_only,
+        hood_ready,
+        p3,
+    ) {
         DutyGate::Allowed => true,
         DutyGate::OffDuty => {
-            let (idx, gar, dist) = nearest_garage(to_pt3(pos));
-            if garage_only && dist > GARAGE_AUTO_OFF_DUTY_RADIUS_M {
-                let _ = g.set_waypoint(Vec3::new(gar.x, gar.y, gar.z));
-                let _ = g.notify(&format!(
-                    "Mechanic: You are OFF DUTY. Drive/teleport to {} ({}) & Clock On Duty!",
-                    MECHANIC_GARAGES[idx].name,
-                    format_distance_m(dist)
-                ));
+            if hood_auto_mode {
+                let _ = g.notify(
+                    "Interactive Mechanic: Pop the car's hood first ([E]/D-Pad Right at front hood) or Clock On Duty!",
+                );
             } else {
                 let _ = g.notify(
-                    "Mechanic: You are OFF DUTY. Select 'Clock On Duty' in the Interactive Mechanic menu first!",
+                    "Interactive Mechanic: Clock On Duty (or enable Hood-Up Mode in Settings) first!",
                 );
             }
             false
@@ -329,12 +366,35 @@ fn ensure_duty_allowed(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> bool {
             let gar = MECHANIC_GARAGES[nearest_idx];
             let _ = g.set_waypoint(Vec3::new(gar.x, gar.y, gar.z));
             let _ = g.notify(&format!(
-                "Mechanic (Garage Only): Head to {nearest_name} ({}) or teleport via Mechanic Garages menu.",
+                "Mechanic (Garage Only): Head to {nearest_name} ({}) or disable Garage Only Mode in Settings.",
                 format_distance_m(dist_m)
             ));
             false
         }
     }
+}
+
+/// Checks whether starting a Customer Work Order is allowed right now (respects `garage_only`).
+fn ensure_work_order_allowed(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> bool {
+    let Ok(me) = g.player() else {
+        return false;
+    };
+    let Ok(pos) = me.position() else {
+        return false;
+    };
+    let p3 = to_pt3(pos);
+    let garage_only = state.borrow().cfg.garage_only;
+    if garage_only && active_garage(p3).is_none() {
+        let (_, gar, dist) = nearest_garage(p3);
+        let _ = g.set_waypoint(Vec3::new(gar.x, gar.y, gar.z));
+        let _ = g.notify(&format!(
+            "Mechanic (Garage Only): Drive/teleport to {} ({}) to accept shop Work Orders!",
+            gar.name,
+            format_distance_m(dist)
+        ));
+        return false;
+    }
+    true
 }
 
 /// Clocks the player On Duty (validating Garage Only Mode) or Off Duty (cleaning all state).
@@ -539,9 +599,32 @@ fn execute_op_now(
     match op {
         MechanicOp::OpenDoor(slot) => {
             natives::set_door_open(g, h, slot, false, false);
+            if slot == DoorSlot::Hood && cfg.hood_auto_mode {
+                let mut st = state.borrow_mut();
+                st.hood_notified_veh = Some(h);
+                drop(st);
+                let _ = g.notify(
+                    "Hood open — Mechanic Mode ACTIVE! Walk around the car & press [E] / D-Pad Right on parts.",
+                );
+            }
         }
         MechanicOp::CloseDoor(slot) => {
             natives::set_door_shut(g, h, slot, false);
+            if slot == DoorSlot::Hood {
+                let was_off_duty = {
+                    let mut st = state.borrow_mut();
+                    st.hood_notified_veh = None;
+                    if !st.on_duty {
+                        withdraw_all_prompts(g, &mut st);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if was_off_duty {
+                    let _ = g.notify("Hood closed — Mechanic Mode finished.");
+                }
+            }
         }
         MechanicOp::DetachDoor(slot) => {
             natives::set_door_broken(g, h, slot, !cfg.drop_removed_panels);
@@ -709,7 +792,7 @@ fn begin_mechanic_op(
     veh: &Vehicle<'_>,
     op: MechanicOp,
 ) -> Result<bool> {
-    if !ensure_duty_allowed(g, state) {
+    if !ensure_vehicle_work_allowed(g, state, veh, op) {
         return Ok(false);
     }
 
@@ -815,9 +898,12 @@ fn cancel_active_job(
 // =================================================================================================
 
 fn start_work_order(g: &Game<'_>, state: &Rc<RefCell<ModState>>, tier: JobTier) -> Result<()> {
-    if !ensure_duty_allowed(g, state) {
+    if !ensure_work_order_allowed(g, state) {
         return Ok(());
     }
+    // Automatically clock On Duty when accepting a Customer Work Order so the player can
+    // immediately walk up and repair the customer vehicle without extra menu clicks.
+    state.borrow_mut().on_duty = true;
     {
         let mut st = state.borrow_mut();
         if let Some(old) = st.work_order.take() {
@@ -1018,16 +1104,38 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
     // 0. Keep single nearest-garage blip updated lazily (ZERO vehicle natives or control touches).
     refresh_nearest_garage_blip(g, state, player_pos, now);
 
+    // 0b. One-time friendly arrival toast whenever entering any of the 32 Leonida Mechanic Garages.
+    if let Some((idx, gar, _)) = active_garage(player_pos) {
+        let should_announce = {
+            let mut st = state.borrow_mut();
+            if st.last_announced_garage != Some(idx) {
+                st.last_announced_garage = Some(idx);
+                true
+            } else {
+                false
+            }
+        };
+        if should_announce {
+            let _ = g.notify(&format!(
+                "{} — park, step out & press [E] / D-Pad Right at the front hood (or open the Mechanic menu)!",
+                gar.name
+            ));
+        }
+    } else if nearest_garage(player_pos).2 > GARAGE_AUTO_OFF_DUTY_RADIUS_M {
+        state.borrow_mut().last_announced_garage = None;
+    }
+
     // 1. INSTANT VEHICLE-ENTRY / SPAWN-INTO-VEHICLE SAFETY GUARD:
     // Whenever the player enters OR spawns into ANY vehicle, immediately withdraw all prompts,
     // record exit-grace timestamp, and cancel any active walk-around job WITHOUT calling
-    // CLEAR_PED_TASKS on the seated driver.
+    // CLEAR_PED_TASKS on the seated driver. ZERO vehicle queries or natives while driving/spawning!
     if me.vehicle().ok().flatten().is_some() {
         let mut auto_off = false;
         {
             let mut st = state.borrow_mut();
             st.last_in_vehicle_ms = now;
             st.seen_vehicle = None;
+            st.hood_notified_veh = None;
             if st.proximity.is_some() {
                 withdraw_all_prompts(g, &mut st);
             }
@@ -1048,40 +1156,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         return Ok(Flow::Continue);
     }
 
-    // 2. OFF-DUTY FAST EXIT: when Off Duty, perform ZERO vehicle queries, ZERO native calls,
-    // and ZERO button prompts!
-    let (on_duty, garage_only) = {
-        let st = state.borrow();
-        (st.on_duty, st.cfg.garage_only)
-    };
-    if !on_duty {
-        let mut st = state.borrow_mut();
-        st.seen_vehicle = None;
-        if st.proximity.is_some() {
-            withdraw_all_prompts(g, &mut st);
-        }
-        if st.active_job.is_some() {
-            cancel_active_job(g, &mut st, None, false);
-        }
-        return Ok(Flow::Continue);
-    }
-
-    // Auto clock Off Duty if the player walked far away from all garages in Garage Only Mode.
-    if garage_only {
-        let (_, _, dist) = nearest_garage(player_pos);
-        if dist > GARAGE_AUTO_OFF_DUTY_RADIUS_M {
-            let mut st = state.borrow_mut();
-            st.on_duty = false;
-            st.seen_vehicle = None;
-            withdraw_all_prompts(g, &mut st);
-            cancel_active_job(g, &mut st, None, false);
-            drop(st);
-            let _ = g.notify("Interactive Mechanic: Left garage — clocked OFF DUTY.");
-            return Ok(Flow::Continue);
-        }
-    }
-
-    // 3. Poll pending Customer Work Order vehicle spawn across ModelStreaming.
+    // 2. Poll pending Customer Work Order vehicle spawn across ModelStreaming.
     let pending = state.borrow().pending_spawn.as_ref().map(|p| {
         (
             p.model,
@@ -1119,7 +1194,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         }
     }
 
-    // 4. Advance active timed mechanic job.
+    // 3. Advance active timed mechanic job (works both On Duty and in Hood-Up Mode).
     let job_done = {
         let mut st = state.borrow_mut();
         if let Some(job) = st.active_job.as_mut() {
@@ -1163,32 +1238,54 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         return Ok(Flow::Continue);
     }
 
-    // 5. On-Duty walk-around proximity detection (strictly on foot, inside garage when required,
-    // no menu open, and ONLY after vehicle has settled stationary >= 1.0s).
-    let (enabled, radius, busy, last_in_veh) = {
+    // 4. Fast exits when prompts are disabled, busy, a menu is open, or both On-Duty & Hood-Up Mode are OFF.
+    let (on_duty, hood_auto_mode, garage_only, enabled, radius, busy, last_in_veh) = {
         let st = state.borrow();
         (
+            st.on_duty,
+            st.cfg.hood_auto_mode,
+            st.cfg.garage_only,
             st.cfg.enabled,
             st.cfg.prompt_radius_m,
             st.active_job.is_some(),
             st.last_in_vehicle_ms,
         )
     };
+
+    // Auto clock Off Duty if the player walked far away from all garages in Garage Only Mode.
+    if on_duty && garage_only && nearest_garage(player_pos).2 > GARAGE_AUTO_OFF_DUTY_RADIUS_M {
+        let mut st = state.borrow_mut();
+        st.on_duty = false;
+        st.seen_vehicle = None;
+        st.hood_notified_veh = None;
+        withdraw_all_prompts(g, &mut st);
+        drop(st);
+        let _ = g.notify("Interactive Mechanic: Left garage — clocked OFF DUTY.");
+        return Ok(Flow::Continue);
+    }
+
     if !enabled
         || busy
         || viper::host::any_menu_blocking()
+        || (!on_duty && !hood_auto_mode)
         || (garage_only && active_garage(player_pos).is_none())
     {
         let mut st = state.borrow_mut();
+        if !on_duty && !hood_auto_mode {
+            st.seen_vehicle = None;
+        }
         if st.proximity.is_some() {
             withdraw_all_prompts(g, &mut st);
         }
         return Ok(Flow::Continue);
     }
 
-    let Ok(veh) = g.nearest_vehicle(radius + 3.5) else {
+    // 5. Find closest vehicle within range and enforce strict 1.0s settle + stationary guard!
+    let search_r = if on_duty { radius + 3.5 } else { 4.5_f32.max(radius + 1.5) };
+    let Ok(veh) = g.nearest_vehicle(search_r) else {
         let mut st = state.borrow_mut();
         st.seen_vehicle = None;
+        st.hood_notified_veh = None;
         if st.proximity.is_some() {
             withdraw_all_prompts(g, &mut st);
         }
@@ -1201,7 +1298,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
     };
 
     // Track first-seen timestamp per vehicle handle so brand-new spawned cars settle >= 1.0s
-    // before we ever invoke snapshot_vehicle / sample_vehicle_bones / offer_prompt.
+    // before we ever invoke even a single read-only hood native.
     let first_seen = {
         let mut st = state.borrow_mut();
         match st.seen_vehicle {
@@ -1221,19 +1318,85 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         return Ok(Flow::Continue);
     }
 
-    let diag = natives::snapshot_vehicle(g, &veh);
-    let Some(hit) = resolve_vehicle_zone(g, &veh, &diag, radius) else {
+    // 6. Decide whether Full Walk-Around Mechanic Mode is active for this vehicle:
+    // - Always active when On Duty; OR
+    // - Automatically active when `hood_auto_mode` is ON and this car's hood is open/detached!
+    let hood_up = if on_duty {
+        true
+    } else {
+        hood_is_open_or_missing(g, &veh)
+    };
+
+    if on_duty || (hood_auto_mode && hood_up) {
+        // Notify once when Hood-Up Auto-Mechanic Mode activates on a vehicle (e.g. hood popped via Trainer).
+        if !on_duty && hood_auto_mode {
+            let should_toast = {
+                let mut st = state.borrow_mut();
+                if st.hood_notified_veh != Some(veh_h) {
+                    st.hood_notified_veh = Some(veh_h);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_toast {
+                let _ = g.notify(
+                    "Mechanic Mode Active (Hood Up)! Walk around the car & press [E] / D-Pad Right on parts.",
+                );
+            }
+        }
+
+        let diag = natives::snapshot_vehicle(g, &veh);
+        let Some(hit) = resolve_vehicle_zone(g, &veh, &diag, radius) else {
+            let mut st = state.borrow_mut();
+            if st.proximity.is_some() {
+                withdraw_all_prompts(g, &mut st);
+            }
+            return Ok(Flow::Continue);
+        };
+
+        let prompts = prompts_for_zone(hit.zone, &diag);
+        let _ = g.offer_prompt(PROMPT_PRIMARY, &prompts.primary_label);
+        state.borrow_mut().proximity = Some(ProximityTarget { veh: veh_h, prompts });
+        return Ok(Flow::Continue);
+    }
+
+    // 7. Hood is CLOSED & Off Duty (with `hood_auto_mode == true`):
+    // ZERO full snapshots and ZERO 12-bone sweeps! Only pure local-space front-hood proximity check.
+    // Walking past the side doors shows ZERO prompts; standing right in front of the hood offers
+    // `[E] / D-Pad Right: Pop Hood (Start Mechanic Work)`.
+    state.borrow_mut().hood_notified_veh = None;
+    let at_hood = veh
+        .position()
+        .ok()
+        .zip(veh.basis().ok())
+        .is_some_and(|(vp, [r, f, u])| {
+            is_standing_at_front_hood(
+                player_pos,
+                to_pt3(vp),
+                [to_pt3(r), to_pt3(f), to_pt3(u)],
+                radius,
+            )
+        });
+
+    if at_hood && natives::does_door_exist(g, veh_h, DoorSlot::Hood) {
+        let label = String::from("Pop Hood (Start Mechanic Work)");
+        let _ = g.offer_prompt(PROMPT_PRIMARY, &label);
+        state.borrow_mut().proximity = Some(ProximityTarget {
+            veh: veh_h,
+            prompts: ZonePrompts {
+                primary_label: label,
+                primary_op: MechanicOp::OpenDoor(DoorSlot::Hood),
+                secondary_label: None,
+                secondary_op: None,
+            },
+        });
+    } else {
         let mut st = state.borrow_mut();
         if st.proximity.is_some() {
             withdraw_all_prompts(g, &mut st);
         }
-        return Ok(Flow::Continue);
-    };
-
-    let prompts = prompts_for_zone(hit.zone, &diag);
-    let _ = g.offer_prompt(PROMPT_PRIMARY, &prompts.primary_label);
-
-    state.borrow_mut().proximity = Some(ProximityTarget { veh: veh_h, prompts });
+    }
 
     Ok(Flow::Continue)
 }
@@ -1264,10 +1427,11 @@ impl MechanicMenu {
     }
 
     fn build_main_page(&self, g: &Game<'_>) -> Page {
-        let (on_duty, garage_only, prompt_radius_m, paid_parts, career, wo_veh) = {
+        let (on_duty, hood_auto_mode, garage_only, prompt_radius_m, paid_parts, career, wo_veh) = {
             let st = self.state.borrow();
             (
                 st.on_duty,
+                st.cfg.hood_auto_mode,
                 st.cfg.garage_only,
                 st.cfg.prompt_radius_m,
                 st.cfg.paid_parts,
@@ -1284,6 +1448,13 @@ impl MechanicMenu {
         let (_, near_gar, near_dist) = nearest_garage(player_pos);
         let in_garage = active_garage(player_pos);
 
+        // Allow inspecting a nearby vehicle whenever On Duty OR when Hood-Up Mode is active on it!
+        let target = self.target_vehicle(g);
+        let target_hood_open = target
+            .as_ref()
+            .is_some_and(|v| hood_is_open_or_missing(g, v));
+        let mechanic_active = on_duty || (hood_auto_mode && target_hood_open);
+
         let (duty_label, duty_detail, duty_desc) = if on_duty {
             let where_txt = in_garage
                 .map(|(_, gar, _)| gar.name)
@@ -1292,7 +1463,15 @@ impl MechanicMenu {
                 String::from("Clock OFF Duty (Stop Mechanic Mode)"),
                 String::from("ON DUTY"),
                 format!(
-                    "Currently ON DUTY ({where_txt}). Select to clock Off Duty and disable all walk-around prompts & background checks."
+                    "Currently ON DUTY ({where_txt}). Select to clock Off Duty (Hood-Up Mode still works whenever you pop a car's hood!)."
+                ),
+            )
+        } else if hood_auto_mode && target_hood_open {
+            (
+                String::from("Clock ON Duty (Full Shift Mode)"),
+                String::from("HOOD UP"),
+                String::from(
+                    "Hood-Up Mechanic Mode is ACTIVE on the nearby car! Walk around & press [E]/D-Pad Right on parts, or close the hood to finish.",
                 ),
             )
         } else if let Some((_, gar, _)) = in_garage {
@@ -1300,7 +1479,7 @@ impl MechanicMenu {
                 format!("Clock ON Duty at {}", gar.name),
                 String::from("IN GARAGE"),
                 String::from(
-                    "You are inside a Leonida Mechanic Garage! Select to go On Duty and unlock walk-around part removal, repairs & Work Orders.",
+                    "Inside a Mechanic Garage! Pop any car's hood ([E]/D-Pad Right at front hood) OR select here to clock On Duty.",
                 ),
             )
         } else if garage_only {
@@ -1315,45 +1494,49 @@ impl MechanicMenu {
             )
         } else {
             (
-                String::from("Clock ON Duty (Work Anywhere)"),
-                String::from("OFF DUTY"),
+                String::from("Clock ON Duty (Or Pop Any Hood!)"),
+                String::from("READY"),
                 String::from(
-                    "Select to go On Duty and enable walk-around part removal, repairs & Work Orders.",
+                    "Walk to any parked car's front hood & press [E]/D-Pad Right to Pop Hood & start working — or select here to clock On Duty!",
                 ),
             )
         };
 
-        // Never snapshot vehicles while Off Duty — keeps Off Duty 100% zero-touch!
-        let target = if on_duty {
-            self.target_vehicle(g)
-        } else {
-            None
-        };
-        let (veh_detail, veh_desc) = if !on_duty {
+        let (veh_detail, veh_desc) = if !mechanic_active && target.is_none() {
             (
-                String::from("Off Duty"),
-                String::from("Clock On Duty at a Mechanic Garage to inspect and wrench on vehicles."),
+                String::from("No Car"),
+                String::from("Park near a car & lift its hood ([E]/D-Pad Right at front hood) to start Mechanic Mode."),
             )
         } else if let Some(ref v) = target {
-            let name = vehicle_display_name(g, &self.state, v);
-            let diag = natives::snapshot_vehicle(g, v);
-            let zone_txt = resolve_vehicle_zone(g, v, &diag, prompt_radius_m)
-                .map(|z| z.zone.label())
-                .unwrap_or("Nearby");
-            (
-                format!("{}% Cond", diag.overall_condition_pct()),
-                format!(
-                    "{name} | Zone: {zone_txt} | Eng {}% | Body {}% | Missing Panels: {} | Flat Tires: {}",
-                    diag.engine_pct(),
-                    diag.body_pct(),
-                    diag.broken_door_count(),
-                    diag.burst_tyre_count()
-                ),
-            )
+            if mechanic_active {
+                let name = vehicle_display_name(g, &self.state, v);
+                let diag = natives::snapshot_vehicle(g, v);
+                let zone_txt = resolve_vehicle_zone(g, v, &diag, prompt_radius_m)
+                    .map(|z| z.zone.label())
+                    .unwrap_or("Nearby");
+                (
+                    format!("{}% Cond", diag.overall_condition_pct()),
+                    format!(
+                        "{name} | Zone: {zone_txt} | Eng {}% | Body {}% | Missing Panels: {} | Flat Tires: {}",
+                        diag.engine_pct(),
+                        diag.body_pct(),
+                        diag.broken_door_count(),
+                        diag.burst_tyre_count()
+                    ),
+                )
+            } else {
+                let name = vehicle_display_name(g, &self.state, v);
+                (
+                    String::from("Pop Hood"),
+                    format!(
+                        "{name} nearby — pop the hood ([E]/D-Pad Right at front hood, via Trainer, or Engine Bay below) to start Mechanic Mode!"
+                    ),
+                )
+            }
         } else {
             (
                 String::from("No Vehicle"),
-                String::from("Walk near a parked vehicle inside the garage (or start a Customer Work Order) to inspect and wrench on it."),
+                String::from("Walk near a parked vehicle (or start a Customer Work Order) to inspect and wrench on it."),
             )
         };
 
@@ -1952,14 +2135,17 @@ impl MechanicMenu {
     fn build_settings_page(&self) -> Page {
         let cfg = self.state.borrow().cfg;
         let rows = vec![
-            Row::toggle("Garage Only Mode (FiveM Realistic)", cfg.garage_only).description(
-                "ON = Must be at one of Leonida's 32 Mechanic Garages & On Duty to take cars apart. OFF = Allow On-Duty roadside work anywhere.",
+            Row::toggle("Hood-Up Auto-Mechanic Mode", cfg.hood_auto_mode).description(
+                "ON (Default): Lifting any parked car's hood ([E]/D-Pad Right at front hood or via Trainer) automatically activates Mechanic Mode!",
+            ),
+            Row::toggle("Garage Only Mode (Strict Shop Bays)", cfg.garage_only).description(
+                "OFF (Default): Hood-Up Mechanic Mode works anywhere. ON = Restricts repairs & hood-up work strictly to Leonida's 32 Mechanic Garages.",
             ),
             Row::toggle("Show Nearest Garage Map Blip", cfg.show_garage_blips).description(
                 "Shows a green car blip on the radar/map for the closest Pay 'n' Spray / Auto Shop.",
             ),
-            Row::toggle("On-Duty Walk-Around Prompts", cfg.enabled).description(
-                "While On Duty on foot next to a parked car, shows a single [E] / D-Pad Right context prompt.",
+            Row::toggle("Walk-Around Prompts ([E]/D-Pad Right)", cfg.enabled).description(
+                "Shows a single non-conflicting [E] / D-Pad Right context prompt on foot near parked cars (zero activity while driving/spawning).",
             ),
             Row::action("Repair / Install Duration")
                 .detail(format!("{:.1}s", cfg.work_duration_ms as f32 / 1000.0))
@@ -2034,10 +2220,18 @@ impl MenuHandler for MechanicMenu {
                     }
                     (PAGE_SETTINGS, 0) => {
                         let mut st = self.state.borrow_mut();
-                        st.cfg.garage_only = on;
+                        st.cfg.hood_auto_mode = on;
+                        if !on && !st.on_duty {
+                            withdraw_all_prompts(g, &mut st);
+                        }
                         st.save_settings(g);
                     }
                     (PAGE_SETTINGS, 1) => {
+                        let mut st = self.state.borrow_mut();
+                        st.cfg.garage_only = on;
+                        st.save_settings(g);
+                    }
+                    (PAGE_SETTINGS, 2) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.show_garage_blips = on;
                         if !on {
@@ -2047,7 +2241,7 @@ impl MenuHandler for MechanicMenu {
                         }
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 2) => {
+                    (PAGE_SETTINGS, 3) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.enabled = on;
                         if !on {
@@ -2055,22 +2249,22 @@ impl MenuHandler for MechanicMenu {
                         }
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 5) => {
+                    (PAGE_SETTINGS, 6) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.paid_parts = on;
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 6) => {
+                    (PAGE_SETTINGS, 7) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.auto_open_hood = on;
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 7) => {
+                    (PAGE_SETTINGS, 8) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.drop_removed_panels = on;
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 8) => {
+                    (PAGE_SETTINGS, 9) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.play_animations = on;
                         st.save_settings(g);
@@ -2395,14 +2589,14 @@ impl MenuHandler for MechanicMenu {
                         }
                     }
 
-                    // Settings cycle rows (rows 3 & 4 after the 3 top toggles)
-                    (PAGE_SETTINGS, 3) => {
+                    // Settings cycle rows (rows 4 & 5 after the 4 top toggles)
+                    (PAGE_SETTINGS, 4) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.work_duration_ms = next_duration_step(st.cfg.work_duration_ms);
                         st.cfg = st.cfg.clamped();
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 4) => {
+                    (PAGE_SETTINGS, 5) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.prompt_radius_m = next_radius_step(st.cfg.prompt_radius_m);
                         st.cfg = st.cfg.clamped();
@@ -2434,7 +2628,8 @@ fn load_initial_config(m: &mut Mod) -> MechanicConfig {
         .and_then(|s| s.trim().parse::<f32>().ok())
         .unwrap_or(PROMPT_RADIUS_DEFAULT_M);
     MechanicConfig {
-        garage_only: m.setting_bool(KEY_GARAGE_ONLY).unwrap_or(true),
+        hood_auto_mode: m.setting_bool(KEY_HOOD_AUTO_MODE).unwrap_or(true),
+        garage_only: m.setting_bool(KEY_GARAGE_ONLY).unwrap_or(false),
         show_garage_blips: m.setting_bool(KEY_SHOW_GARAGE_BLIPS).unwrap_or(true),
         enabled: m.setting_bool(KEY_ENABLED).unwrap_or(true),
         work_duration_ms: dur,
@@ -2449,13 +2644,13 @@ fn load_initial_config(m: &mut Mod) -> MechanicConfig {
 
 fn register(m: &mut Mod) {
     m.author("VIper").description(
-        "Interactive FiveM-style GTA VI mechanic across 32 Leonida garages: clock On Duty, detach & bolt on individual doors/hood/trunk/tires/windows, rebuild engines, swap custom parts & tunes, and complete paid Customer Work Orders",
+        "Interactive FiveM-style GTA VI mechanic with Hood-Up Auto-Mechanic Mode & 32 Leonida garages: pop any hood to detach/install doors, hood, trunk, tires, windows, rebuild engines, swap custom parts & tunes, and complete paid Customer Work Orders",
     );
 
     let cfg = load_initial_config(m);
     let state = Rc::new(RefCell::new(ModState::new(cfg)));
 
-    // Startup heartbeat timer (350 ms) — stays 100% idle (zero vehicle queries/prompts) while Off Duty.
+    // Startup heartbeat timer (350 ms) — zero vehicle queries/natives while driving or spawning.
     {
         let st_start = state.clone();
         m.on_start(move |g| {
@@ -2464,8 +2659,9 @@ fn register(m: &mut Mod) {
             let id = g.every(HEARTBEAT_MS, move |g2| mechanic_heartbeat(g2, &st_tick));
             st_start.borrow_mut().heartbeat = Some(id);
             viper::log!(
-                "interactive-mechanic v{} ready (off_duty=true garage_only={} garages={} duration={}ms radius={:.1}m paid={})",
+                "interactive-mechanic v{} ready (hood_auto_mode={} garage_only={} garages={} duration={}ms radius={:.1}m paid={})",
                 MOD_VERSION,
+                st_start.borrow().cfg.hood_auto_mode,
                 st_start.borrow().cfg.garage_only,
                 MECHANIC_GARAGES.len(),
                 st_start.borrow().cfg.work_duration_ms,
@@ -2510,8 +2706,9 @@ fn register(m: &mut Mod) {
         state: state.clone(),
     });
 
-    // Single non-conflicting On-Duty walk-around context prompt: `[E]` / `D-Pad Right`.
-    // Hard-guarded at execution time so it NEVER fires Off Duty, in a vehicle, or on moving cars.
+    // Single non-conflicting walk-around context prompt: `[E]` / `D-Pad Right`.
+    // Hard-guarded at execution time so it NEVER fires in a vehicle, while a menu is open,
+    // or on moving/unsettled cars.
     {
         let st_p = state.clone();
         m.button_prompt(
@@ -2527,21 +2724,11 @@ fn register(m: &mut Mod) {
                     withdraw_all_prompts(g, &mut st_p.borrow_mut());
                     return Ok(());
                 }
-                let (on_duty, garage_only, picked) = {
-                    let st = st_p.borrow();
-                    (
-                        st.on_duty,
-                        st.cfg.garage_only,
-                        st.proximity.as_ref().map(|p| (p.veh, p.prompts.primary_op)),
-                    )
-                };
-                let Ok(pos) = me.position() else {
-                    return Ok(());
-                };
-                if evaluate_duty_gate(on_duty, garage_only, to_pt3(pos)) != DutyGate::Allowed {
-                    withdraw_all_prompts(g, &mut st_p.borrow_mut());
-                    return Ok(());
-                }
+                let picked = st_p
+                    .borrow()
+                    .proximity
+                    .as_ref()
+                    .map(|p| (p.veh, p.prompts.primary_op));
                 if let Some((veh_h, op)) = picked {
                     if let Some(veh) = g.vehicle_from_handle(veh_h) {
                         if veh.speed().unwrap_or(99.0) < MAX_WORK_VEHICLE_SPEED_MPS {
@@ -2769,7 +2956,8 @@ mod tests {
     #[test]
     fn default_config_matches_ui_defaults() {
         let c = MechanicConfig::default();
-        assert!(c.garage_only);
+        assert!(c.hood_auto_mode);
+        assert!(!c.garage_only);
         assert!(c.show_garage_blips);
         assert!(c.enabled);
         assert_eq!(c.work_duration_ms, 2_500);
@@ -2781,10 +2969,11 @@ mod tests {
     }
 
     #[test]
-    fn mod_starts_off_duty_by_default() {
+    fn mod_starts_off_duty_with_hood_auto_mode_ready() {
         let st = ModState::new(MechanicConfig::default());
         assert!(!st.on_duty);
-        assert!(st.cfg.garage_only);
+        assert!(st.cfg.hood_auto_mode);
+        assert!(!st.cfg.garage_only);
     }
 
     #[test]

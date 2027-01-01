@@ -154,19 +154,30 @@
 <body>
   <div class="header">
     <div class="title">Interactive Mechanic</div>
-    <span class="badge">32 Garages &bull; On-Duty Parts &bull; Work Orders</span>
+    <span class="badge">Hood-Up Mode &bull; 32 Garages &bull; Work Orders</span>
   </div>
 
   <div class="card">
-    <div class="section-label">Garage Duty &amp; Walk-Around</div>
+    <div class="section-label">Hood-Up Mode &amp; Garages</div>
 
     <div class="row">
       <div>
-        <div class="label">Garage Only Mode (FiveM Realistic)</div>
-        <div class="desc">ON (Recommended): You must be at one of Leonida's 32 Pay 'n' Spray / Auto Shops and clocked <strong>On Duty</strong> to take cars apart or accept shop orders. OFF: Allows On-Duty roadside repairs anywhere.</div>
+        <div class="label">Hood-Up Auto-Mechanic Mode</div>
+        <div class="desc">ON (Recommended): Lifting any parked car's hood (press <code>[E]</code> / <code>D-Pad Right</code> at the front hood, or pop the hood via Trainer) automatically activates Mechanic Mode for that car. Close the hood or get in any car to finish!</div>
       </div>
       <label class="switch">
-        <input type="checkbox" id="garage_only" checked />
+        <input type="checkbox" id="hood_auto_mode" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="row">
+      <div>
+        <div class="label">Garage Only Mode (Strict Shop Bays)</div>
+        <div class="desc">OFF (Default): Pop any parked car's hood anywhere to work on it. ON: Restricts hood-up mechanic work and On-Duty wrenching strictly to Leonida's 32 Pay 'n' Spray &amp; Auto Shops.</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="garage_only" />
         <span class="slider"></span>
       </label>
     </div>
@@ -266,9 +277,9 @@
 
   <div class="card">
     <p class="note">
-      <strong>How to Play:</strong> Open the <strong>Interactive Mechanic</strong> menu (Key Bindings tab or controller menu chord),
-      drive or teleport to any of Leonida's <strong>32 Mechanic Garages</strong>, and select <strong>Clock On Duty</strong>.
-      Step out of your car and press <code>E</code> / <code>D-Pad Right</code> near any part to disassemble, repair, or upgrade!
+      <strong>How to Play:</strong> Park any car, step out, walk to the <strong>front hood</strong>, and press
+      <code>E</code> / <code>D-Pad Right</code> to <strong>Pop Hood (Start Mechanic Work)</strong> — or pop the hood with VIper Trainer!
+      Once the hood is up, walk around the engine, doors, trunk, and wheels to take parts off or bolt new ones on. Close the hood when finished, or open the menu for Customer Work Orders &amp; all 32 Leonida Mechanic Garages!
     </p>
   </div>
 
@@ -277,7 +288,8 @@
 <script>
 (function () {
   const BOOL_FIELDS = [
-    ["garage_only", true],
+    ["hood_auto_mode", true],
+    ["garage_only", false],
     ["show_garage_blips", true],
     ["enabled", true],
     ["paid_parts", false],
