@@ -1,12 +1,14 @@
-//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.0-beta.2):
+//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.0-beta.3):
 //! Hands-on FiveM-inspired vehicle mechanic mod for GTA VI `1.0.2.1`.
 //!
-//! Walk around any vehicle on foot to inspect and work on exact physical parts by GTA VI skeleton
-//! bone proximity (Engine Bay, Doors, Hood, Trunk, Wheels/Tires, Windows, Exhaust): physically
-//! detach and bolt on brand-new individual panels with surgical state preservation, unbolt/mount
-//! individual tires or upgrade to bulletproof tires, rebuild smoking engines, tune ECU stages,
-//! install/remove live native vehicle custom parts right outside the car, wash & respray, and
-//! complete paid Customer Work Orders with live checklists, map blips, and persistent Career Ranks.
+//! Drive or teleport to any of Leonida's 32 verified Pay 'n' Spray & Auto Shops, clock On Duty,
+//! and walk around any parked vehicle on foot to inspect and work on exact physical parts by
+//! GTA VI skeleton bone proximity (Engine Bay, Doors, Hood, Trunk, Wheels/Tires, Windows, Exhaust):
+//! physically detach and bolt on brand-new individual panels with surgical state preservation,
+//! unbolt/mount individual tires or upgrade to bulletproof tires, rebuild smoking engines, tune
+//! ECU stages, install/remove live native vehicle custom parts right outside the car, wash &
+//! respray, and complete paid Customer Work Orders with live checklists, map blips, and
+//! persistent Career Ranks. Zero background vehicle activity when Off Duty or inside any vehicle.
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(test, allow(dead_code))]
@@ -31,11 +33,13 @@ use viper::{
 };
 
 use crate::core_logic::{
-    bounded_crouch_ms, format_progress_bar, group_custom_slots, prompts_for_zone,
-    resolve_closest_zone, CareerStats, DoorSlot, JobTier, MechanicConfig, MechanicOp, Pt3,
-    SurgicalRestorePlan, TuneStage, VehicleDiagnostics, WheelSlot, WindowSlot, WorkOrderProgress,
-    ZoneHit, ZonePrompts, PROMPT_RADIUS_DEFAULT_M, RESPRAY_PRESETS, TUNE_STAGES,
-    WORK_DURATION_DEFAULT_MS,
+    active_garage, bounded_crouch_ms, evaluate_duty_gate, format_distance_m, format_progress_bar,
+    garages_sorted_by_distance, group_custom_slots, nearest_garage, prompts_for_zone,
+    resolve_closest_zone, should_clear_tasks_on_cancel, vehicle_ready_for_mechanic, CareerStats,
+    DoorSlot, DutyGate, JobTier, MechanicConfig, MechanicOp, Pt3, SurgicalRestorePlan, TuneStage,
+    VehicleDiagnostics, WheelSlot, WindowSlot, WorkOrderProgress, ZoneHit, ZonePrompts,
+    GARAGE_AUTO_OFF_DUTY_RADIUS_M, MAX_WORK_VEHICLE_SPEED_MPS, MECHANIC_GARAGES,
+    PROMPT_RADIUS_DEFAULT_M, RESPRAY_PRESETS, TUNE_STAGES, WORK_DURATION_DEFAULT_MS,
 };
 
 #[cfg(not(test))]
@@ -44,6 +48,8 @@ viper::register!(register);
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // Persistent `[mod]` settings keys (synced with `viper_interactive_mechanic.ui.html`).
+const KEY_GARAGE_ONLY: &str = "garage_only";
+const KEY_SHOW_GARAGE_BLIPS: &str = "show_garage_blips";
 const KEY_ENABLED: &str = "enabled";
 const KEY_WORK_DURATION_MS: &str = "work_duration_ms";
 const KEY_PROMPT_RADIUS_M: &str = "prompt_radius_m";
@@ -62,6 +68,8 @@ const STORE_EARNED: &str = "career.total_earned";
 const PROMPT_PRIMARY: &str = "mechanic_interact";
 /// Lightweight heartbeat interval (ms); avoids per-frame native spam.
 const HEARTBEAT_MS: u64 = 350;
+/// Nearest-garage blip refresh cadence (ms).
+const GARAGE_BLIP_REFRESH_MS: u64 = 3_000;
 
 // Menu page IDs.
 const PAGE_MAIN: u32 = 0;
@@ -75,6 +83,7 @@ const PAGE_CUSTOM_ITEMS: u32 = 7;
 const PAGE_RESPRAY: u32 = 8;
 const PAGE_WORK_ORDERS: u32 = 9;
 const PAGE_SETTINGS: u32 = 10;
+const PAGE_GARAGES: u32 = 11;
 
 // Curated step presets for cycling menu rows (synced with launcher UI sliders).
 const DURATION_STEPS_MS: [u32; 8] = [500, 1000, 1500, 2000, 2500, 3500, 5000, 7500];
@@ -137,6 +146,16 @@ enum WorkOrderRowAction {
 
 struct ModState {
     cfg: MechanicConfig,
+    /// FiveM-style Mechanic Duty status — ALWAYS starts `false` (Off Duty) on startup!
+    /// While Off Duty, ZERO vehicle queries, ZERO native calls, and ZERO button prompts run.
+    on_duty: bool,
+    /// Nearest-garage map blip `(garage_idx, Blip)` when `cfg.show_garage_blips` is enabled.
+    garage_blip: Option<(usize, Blip)>,
+    last_blip_check_ms: u64,
+    /// Last timestamp (ms) when `me.vehicle().is_some()` — enforces 1s settle grace on exit.
+    last_in_vehicle_ms: u64,
+    /// `(veh_handle, first_seen_ms)` — ensures brand-new spawned cars settle >= 1s before any native runs.
+    seen_vehicle: Option<(ScriptHandle, u64)>,
     career: CareerStats,
     career_loaded: bool,
     heartbeat: Option<TaskId>,
@@ -151,6 +170,7 @@ struct ModState {
     work_order_actions: Vec<WorkOrderRowAction>,
     listed_custom_items: Vec<(u32, bool)>,
     listed_custom_slots: Vec<(u32, usize, usize)>,
+    sorted_garages: Vec<usize>,
     /// Rolling counter to diversify spawned Customer Work Order models.
     job_seed: usize,
     /// Cached `(model_hash, display_name)` to avoid rescanning the full vehicle catalog repeatedly.
@@ -161,6 +181,11 @@ impl ModState {
     fn new(cfg: MechanicConfig) -> Self {
         Self {
             cfg: cfg.clamped(),
+            on_duty: false,
+            garage_blip: None,
+            last_blip_check_ms: 0,
+            last_in_vehicle_ms: 0,
+            seen_vehicle: None,
             career: CareerStats::default(),
             career_loaded: false,
             heartbeat: None,
@@ -173,6 +198,7 @@ impl ModState {
             work_order_actions: Vec::new(),
             listed_custom_items: Vec::new(),
             listed_custom_slots: Vec::new(),
+            sorted_garages: Vec::new(),
             job_seed: 0,
             cached_model_name: None,
         }
@@ -200,6 +226,8 @@ impl ModState {
 
     fn save_settings(&self, g: &Game<'_>) {
         let s = g.settings();
+        let _ = s.set(KEY_GARAGE_ONLY, self.cfg.garage_only);
+        let _ = s.set(KEY_SHOW_GARAGE_BLIPS, self.cfg.show_garage_blips);
         let _ = s.set(KEY_ENABLED, self.cfg.enabled);
         let _ = s.set(KEY_WORK_DURATION_MS, self.cfg.work_duration_ms);
         let _ = s.set(KEY_PROMPT_RADIUS_M, format!("{:.1}", self.cfg.prompt_radius_m));
@@ -209,6 +237,179 @@ impl ModState {
         let _ = s.set(KEY_PLAY_ANIMS, self.cfg.play_animations);
         let _ = s.save();
     }
+}
+
+// =================================================================================================
+// Garage Blip, Duty & Teleport Helpers
+// =================================================================================================
+
+fn remove_garage_blip(g: &Game<'_>, st: &mut ModState) {
+    if let Some((_, b)) = st.garage_blip.take() {
+        let _ = g.remove_blip(b);
+    }
+}
+
+/// Keeps a single lightweight map blip pointing to the nearest of Leonida's 32 Mechanic Garages
+/// (refreshed at most once every 3 seconds; touches ZERO vehicles or controls).
+fn refresh_nearest_garage_blip(g: &Game<'_>, state: &Rc<RefCell<ModState>>, player_pos: Pt3, now: u64) {
+    let (show, last, cur_idx) = {
+        let st = state.borrow();
+        (
+            st.cfg.show_garage_blips,
+            st.last_blip_check_ms,
+            st.garage_blip.as_ref().map(|(i, _)| *i),
+        )
+    };
+    if !show {
+        if cur_idx.is_some() {
+            remove_garage_blip(g, &mut state.borrow_mut());
+        }
+        return;
+    }
+    if cur_idx.is_some() && now.saturating_sub(last) < GARAGE_BLIP_REFRESH_MS {
+        return;
+    }
+    state.borrow_mut().last_blip_check_ms = now;
+
+    let (idx, gar, _) = nearest_garage(player_pos);
+    if cur_idx == Some(idx) {
+        return;
+    }
+    {
+        let mut st = state.borrow_mut();
+        remove_garage_blip(g, &mut st);
+    }
+    if let Ok(b) = g.add_blip(BlipType::CAR, Vec3::new(gar.x, gar.y, gar.z)) {
+        let _ = g.set_blip_style(b, BlipType::GREEN, true);
+        state.borrow_mut().garage_blip = Some((idx, b));
+    }
+}
+
+fn player_in_vehicle(g: &Game<'_>) -> bool {
+    g.player()
+        .ok()
+        .is_some_and(|p| p.vehicle().ok().flatten().is_some())
+}
+
+/// Enforces FiveM-style On-Duty + Garage Only gate; guides the player with a GPS waypoint if blocked.
+fn ensure_duty_allowed(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> bool {
+    let Ok(me) = g.player() else {
+        return false;
+    };
+    let Ok(pos) = me.position() else {
+        return false;
+    };
+    let (on_duty, garage_only) = {
+        let st = state.borrow();
+        (st.on_duty, st.cfg.garage_only)
+    };
+    match evaluate_duty_gate(on_duty, garage_only, to_pt3(pos)) {
+        DutyGate::Allowed => true,
+        DutyGate::OffDuty => {
+            let (idx, gar, dist) = nearest_garage(to_pt3(pos));
+            if garage_only && dist > GARAGE_AUTO_OFF_DUTY_RADIUS_M {
+                let _ = g.set_waypoint(Vec3::new(gar.x, gar.y, gar.z));
+                let _ = g.notify(&format!(
+                    "Mechanic: You are OFF DUTY. Drive/teleport to {} ({}) & Clock On Duty!",
+                    MECHANIC_GARAGES[idx].name,
+                    format_distance_m(dist)
+                ));
+            } else {
+                let _ = g.notify(
+                    "Mechanic: You are OFF DUTY. Select 'Clock On Duty' in the Interactive Mechanic menu first!",
+                );
+            }
+            false
+        }
+        DutyGate::OutsideGarage {
+            nearest_idx,
+            nearest_name,
+            dist_m,
+        } => {
+            let gar = MECHANIC_GARAGES[nearest_idx];
+            let _ = g.set_waypoint(Vec3::new(gar.x, gar.y, gar.z));
+            let _ = g.notify(&format!(
+                "Mechanic (Garage Only): Head to {nearest_name} ({}) or teleport via Mechanic Garages menu.",
+                format_distance_m(dist_m)
+            ));
+            false
+        }
+    }
+}
+
+/// Clocks the player On Duty (validating Garage Only Mode) or Off Duty (cleaning all state).
+fn toggle_mechanic_duty(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> bool {
+    let currently_on = state.borrow().on_duty;
+    if currently_on {
+        let in_car = player_in_vehicle(g);
+        let mut st = state.borrow_mut();
+        st.on_duty = false;
+        st.seen_vehicle = None;
+        cancel_active_job(g, &mut st, None, in_car);
+        withdraw_all_prompts(g, &mut st);
+        drop(st);
+        let _ = g.notify("Interactive Mechanic: Clocked OFF DUTY.");
+        return false;
+    }
+
+    let Ok(me) = g.player() else {
+        return false;
+    };
+    let Ok(pos) = me.position() else {
+        return false;
+    };
+    let p3 = to_pt3(pos);
+    let garage_only = state.borrow().cfg.garage_only;
+
+    if garage_only {
+        if let Some((_, gar, _)) = active_garage(p3) {
+            state.borrow_mut().on_duty = true;
+            let _ = g.notify(&format!(
+                "Interactive Mechanic: ON DUTY at {}! Step out next to a parked car to work.",
+                gar.name
+            ));
+            return true;
+        }
+        let (_, gar, dist) = nearest_garage(p3);
+        let _ = g.set_waypoint(Vec3::new(gar.x, gar.y, gar.z));
+        let _ = g.notify(&format!(
+            "Mechanic (Garage Only): Drive/teleport to {} ({}) to clock On Duty! GPS waypoint set.",
+            gar.name,
+            format_distance_m(dist)
+        ));
+        return false;
+    }
+
+    state.borrow_mut().on_duty = true;
+    let _ = g.notify("Interactive Mechanic: ON DUTY (Roadside / Work Anywhere mode)!");
+    true
+}
+
+/// Safely teleports the player (and their vehicle if driving) to garage `idx`.
+fn teleport_to_garage(g: &Game<'_>, state: &Rc<RefCell<ModState>>, idx: usize) {
+    let Some(gar) = MECHANIC_GARAGES.get(idx) else {
+        return;
+    };
+    let dest = Vec3::new(gar.x, gar.y, gar.z + 0.5);
+    let Ok(me) = g.player() else {
+        return;
+    };
+    let in_car = me.vehicle().ok().flatten();
+    {
+        let mut st = state.borrow_mut();
+        st.seen_vehicle = None;
+        withdraw_all_prompts(g, &mut st);
+        cancel_active_job(g, &mut st, None, in_car.is_some());
+    }
+    if let Some(veh) = in_car {
+        let _ = veh.set_position(dest);
+    } else {
+        let _ = me.teleport(dest);
+    }
+    let _ = g.notify(&format!(
+        "Arrived at {} — open menu to Clock On Duty!",
+        gar.name
+    ));
 }
 
 // =================================================================================================
@@ -508,6 +709,10 @@ fn begin_mechanic_op(
     veh: &Vehicle<'_>,
     op: MechanicOp,
 ) -> Result<bool> {
+    if !ensure_duty_allowed(g, state) {
+        return Ok(false);
+    }
+
     let h = veh.handle()?;
     if op.is_instant() {
         execute_op_now(g, state, h, op)?;
@@ -585,12 +790,18 @@ fn begin_mechanic_op(
     Ok(true)
 }
 
-fn cancel_active_job(g: &Game<'_>, st: &mut ModState, reason: Option<&str>) {
+fn cancel_active_job(
+    g: &Game<'_>,
+    st: &mut ModState,
+    reason: Option<&str>,
+    player_in_vehicle: bool,
+) {
     if let Some(job) = st.active_job.take() {
         if let Some(sub) = job.subtitle {
             g.remove_subtitle(sub);
         }
-        if job.playing_anim {
+        // CRITICAL: NEVER call CLEAR_PED_TASKS when the player entered or spawned into a vehicle!
+        if should_clear_tasks_on_cancel(job.playing_anim, player_in_vehicle) {
             natives::clear_mechanic_tasks(g);
         }
         if let Some(msg) = reason {
@@ -604,6 +815,9 @@ fn cancel_active_job(g: &Game<'_>, st: &mut ModState, reason: Option<&str>) {
 // =================================================================================================
 
 fn start_work_order(g: &Game<'_>, state: &Rc<RefCell<ModState>>, tier: JobTier) -> Result<()> {
+    if !ensure_duty_allowed(g, state) {
+        return Ok(());
+    }
     {
         let mut st = state.borrow_mut();
         if let Some(old) = st.work_order.take() {
@@ -793,8 +1007,81 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
     }
 
     let now = g.now_ms();
+    let Ok(me) = g.player() else {
+        return Ok(Flow::Continue);
+    };
+    let Ok(p_vec) = me.position() else {
+        return Ok(Flow::Continue);
+    };
+    let player_pos = to_pt3(p_vec);
 
-    // 1. Poll pending Customer Work Order vehicle spawn across ModelStreaming.
+    // 0. Keep single nearest-garage blip updated lazily (ZERO vehicle natives or control touches).
+    refresh_nearest_garage_blip(g, state, player_pos, now);
+
+    // 1. INSTANT VEHICLE-ENTRY / SPAWN-INTO-VEHICLE SAFETY GUARD:
+    // Whenever the player enters OR spawns into ANY vehicle, immediately withdraw all prompts,
+    // record exit-grace timestamp, and cancel any active walk-around job WITHOUT calling
+    // CLEAR_PED_TASKS on the seated driver.
+    if me.vehicle().ok().flatten().is_some() {
+        let mut auto_off = false;
+        {
+            let mut st = state.borrow_mut();
+            st.last_in_vehicle_ms = now;
+            st.seen_vehicle = None;
+            if st.proximity.is_some() {
+                withdraw_all_prompts(g, &mut st);
+            }
+            if st.active_job.is_some() {
+                cancel_active_job(g, &mut st, None, true);
+            }
+            if st.on_duty && st.cfg.garage_only {
+                let (_, _, dist) = nearest_garage(player_pos);
+                if dist > GARAGE_AUTO_OFF_DUTY_RADIUS_M {
+                    st.on_duty = false;
+                    auto_off = true;
+                }
+            }
+        }
+        if auto_off {
+            let _ = g.notify("Interactive Mechanic: Left garage — clocked OFF DUTY.");
+        }
+        return Ok(Flow::Continue);
+    }
+
+    // 2. OFF-DUTY FAST EXIT: when Off Duty, perform ZERO vehicle queries, ZERO native calls,
+    // and ZERO button prompts!
+    let (on_duty, garage_only) = {
+        let st = state.borrow();
+        (st.on_duty, st.cfg.garage_only)
+    };
+    if !on_duty {
+        let mut st = state.borrow_mut();
+        st.seen_vehicle = None;
+        if st.proximity.is_some() {
+            withdraw_all_prompts(g, &mut st);
+        }
+        if st.active_job.is_some() {
+            cancel_active_job(g, &mut st, None, false);
+        }
+        return Ok(Flow::Continue);
+    }
+
+    // Auto clock Off Duty if the player walked far away from all garages in Garage Only Mode.
+    if garage_only {
+        let (_, _, dist) = nearest_garage(player_pos);
+        if dist > GARAGE_AUTO_OFF_DUTY_RADIUS_M {
+            let mut st = state.borrow_mut();
+            st.on_duty = false;
+            st.seen_vehicle = None;
+            withdraw_all_prompts(g, &mut st);
+            cancel_active_job(g, &mut st, None, false);
+            drop(st);
+            let _ = g.notify("Interactive Mechanic: Left garage — clocked OFF DUTY.");
+            return Ok(Flow::Continue);
+        }
+    }
+
+    // 3. Poll pending Customer Work Order vehicle spawn across ModelStreaming.
     let pending = state.borrow().pending_spawn.as_ref().map(|p| {
         (
             p.model,
@@ -832,22 +1119,13 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         }
     }
 
-    // 2. Advance active timed mechanic job.
+    // 4. Advance active timed mechanic job.
     let job_done = {
         let mut st = state.borrow_mut();
         if let Some(job) = st.active_job.as_mut() {
-            let Ok(me) = g.player() else {
-                cancel_active_job(g, &mut st, None);
-                return Ok(Flow::Continue);
-            };
-            let moved_far = me
-                .position()
-                .ok()
-                .map(to_pt3)
-                .is_some_and(|p| p.dist(job.anchor) > 3.5);
-            let entered_car = me.vehicle().ok().flatten().is_some();
-            if moved_far || entered_car || g.vehicle_from_handle(job.veh).is_none() {
-                cancel_active_job(g, &mut st, Some("Mechanic: Repair cancelled."));
+            let moved_far = player_pos.dist(job.anchor) > 3.5;
+            if moved_far || g.vehicle_from_handle(job.veh).is_none() {
+                cancel_active_job(g, &mut st, Some("Mechanic: Repair cancelled."), false);
                 None
             } else {
                 let elapsed = now.saturating_sub(job.started_ms);
@@ -885,27 +1163,22 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         return Ok(Flow::Continue);
     }
 
-    // 3. Walk-around proximity detection when on foot near a vehicle (skipped while any menu is open).
-    let (enabled, radius, busy) = {
+    // 5. On-Duty walk-around proximity detection (strictly on foot, inside garage when required,
+    // no menu open, and ONLY after vehicle has settled stationary >= 1.0s).
+    let (enabled, radius, busy, last_in_veh) = {
         let st = state.borrow();
         (
             st.cfg.enabled,
             st.cfg.prompt_radius_m,
             st.active_job.is_some(),
+            st.last_in_vehicle_ms,
         )
     };
-    if !enabled || busy || viper::host::any_menu_blocking() {
-        let mut st = state.borrow_mut();
-        if st.proximity.is_some() {
-            withdraw_all_prompts(g, &mut st);
-        }
-        return Ok(Flow::Continue);
-    }
-
-    let Ok(me) = g.player() else {
-        return Ok(Flow::Continue);
-    };
-    if me.vehicle().ok().flatten().is_some() {
+    if !enabled
+        || busy
+        || viper::host::any_menu_blocking()
+        || (garage_only && active_garage(player_pos).is_none())
+    {
         let mut st = state.borrow_mut();
         if st.proximity.is_some() {
             withdraw_all_prompts(g, &mut st);
@@ -915,15 +1188,39 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
 
     let Ok(veh) = g.nearest_vehicle(radius + 3.5) else {
         let mut st = state.borrow_mut();
+        st.seen_vehicle = None;
         if st.proximity.is_some() {
             withdraw_all_prompts(g, &mut st);
         }
         return Ok(Flow::Continue);
     };
 
+    let speed = veh.speed().unwrap_or(99.0);
     let Ok(veh_h) = veh.handle() else {
         return Ok(Flow::Continue);
     };
+
+    // Track first-seen timestamp per vehicle handle so brand-new spawned cars settle >= 1.0s
+    // before we ever invoke snapshot_vehicle / sample_vehicle_bones / offer_prompt.
+    let first_seen = {
+        let mut st = state.borrow_mut();
+        match st.seen_vehicle {
+            Some((prev_h, t0)) if prev_h == veh_h => Some(t0),
+            _ => {
+                st.seen_vehicle = Some((veh_h, now));
+                Some(now)
+            }
+        }
+    };
+
+    if !vehicle_ready_for_mechanic(false, now, last_in_veh, first_seen, speed) {
+        let mut st = state.borrow_mut();
+        if st.proximity.is_some() {
+            withdraw_all_prompts(g, &mut st);
+        }
+        return Ok(Flow::Continue);
+    }
+
     let diag = natives::snapshot_vehicle(g, &veh);
     let Some(hit) = resolve_vehicle_zone(g, &veh, &diag, radius) else {
         let mut st = state.borrow_mut();
@@ -967,18 +1264,77 @@ impl MechanicMenu {
     }
 
     fn build_main_page(&self, g: &Game<'_>) -> Page {
-        let (enabled, prompt_radius_m, paid_parts, career, wo_veh) = {
+        let (on_duty, garage_only, prompt_radius_m, paid_parts, career, wo_veh) = {
             let st = self.state.borrow();
             (
-                st.cfg.enabled,
+                st.on_duty,
+                st.cfg.garage_only,
                 st.cfg.prompt_radius_m,
                 st.cfg.paid_parts,
                 st.career,
                 st.work_order.as_ref().map(|w| w.veh),
             )
         };
-        let target = self.target_vehicle(g);
-        let (veh_detail, veh_desc) = if let Some(ref v) = target {
+        let player_pos = g
+            .player()
+            .ok()
+            .and_then(|p| p.position().ok())
+            .map(to_pt3)
+            .unwrap_or_default();
+        let (_, near_gar, near_dist) = nearest_garage(player_pos);
+        let in_garage = active_garage(player_pos);
+
+        let (duty_label, duty_detail, duty_desc) = if on_duty {
+            let where_txt = in_garage
+                .map(|(_, gar, _)| gar.name)
+                .unwrap_or("Roadside");
+            (
+                String::from("Clock OFF Duty (Stop Mechanic Mode)"),
+                String::from("ON DUTY"),
+                format!(
+                    "Currently ON DUTY ({where_txt}). Select to clock Off Duty and disable all walk-around prompts & background checks."
+                ),
+            )
+        } else if let Some((_, gar, _)) = in_garage {
+            (
+                format!("Clock ON Duty at {}", gar.name),
+                String::from("IN GARAGE"),
+                String::from(
+                    "You are inside a Leonida Mechanic Garage! Select to go On Duty and unlock walk-around part removal, repairs & Work Orders.",
+                ),
+            )
+        } else if garage_only {
+            (
+                String::from("Clock ON Duty (Drive to Garage First)"),
+                String::from("OFF DUTY"),
+                format!(
+                    "Garage Only Mode is ON. Nearest shop: {} ({}). Select to set GPS waypoint or use Mechanic Garages & Teleport below!",
+                    near_gar.name,
+                    format_distance_m(near_dist)
+                ),
+            )
+        } else {
+            (
+                String::from("Clock ON Duty (Work Anywhere)"),
+                String::from("OFF DUTY"),
+                String::from(
+                    "Select to go On Duty and enable walk-around part removal, repairs & Work Orders.",
+                ),
+            )
+        };
+
+        // Never snapshot vehicles while Off Duty — keeps Off Duty 100% zero-touch!
+        let target = if on_duty {
+            self.target_vehicle(g)
+        } else {
+            None
+        };
+        let (veh_detail, veh_desc) = if !on_duty {
+            (
+                String::from("Off Duty"),
+                String::from("Clock On Duty at a Mechanic Garage to inspect and wrench on vehicles."),
+            )
+        } else if let Some(ref v) = target {
             let name = vehicle_display_name(g, &self.state, v);
             let diag = natives::snapshot_vehicle(g, v);
             let zone_txt = resolve_vehicle_zone(g, v, &diag, prompt_radius_m)
@@ -997,7 +1353,7 @@ impl MechanicMenu {
         } else {
             (
                 String::from("No Vehicle"),
-                String::from("Walk near any vehicle (or start a Customer Work Order below) to inspect and wrench on it."),
+                String::from("Walk near a parked vehicle inside the garage (or start a Customer Work Order) to inspect and wrench on it."),
             )
         };
 
@@ -1013,17 +1369,26 @@ impl MechanicMenu {
         };
 
         let rows = vec![
-            Row::toggle("Mechanic Walk-Around Mode", enabled).description(
-                "Shows a single non-conflicting context prompt ([E] / D-Pad Right) as you walk around a vehicle's engine, doors, hood, trunk, and wheels.",
-            ),
+            Row::action(duty_label)
+                .detail(duty_detail)
+                .description(duty_desc),
+            Row::submenu("Mechanic Garages (32 Shops) & Teleport")
+                .detail(format_distance_m(near_dist))
+                .description(format!(
+                    "Nearest: {} ({}). Teleport right to any of Leonida's 32 verified Pay 'n' Spray & Auto Shops (brings your car!).",
+                    near_gar.name,
+                    format_distance_m(near_dist)
+                )),
             Row::submenu("Live Diagnostics & Inspection")
                 .detail(veh_detail)
                 .description(veh_desc),
             Row::submenu("Engine Bay & Powertrain")
                 .detail(if target.is_some() {
                     "Hood / Engine / ECU"
-                } else {
+                } else if on_duty {
                     "No Car"
+                } else {
+                    "Off Duty"
                 })
                 .description(
                     "Pop/detach/install hood, rebuild smoking engines & fuel tanks, toggle ignition, and flash ECU/Turbo tunes.",
@@ -1053,18 +1418,22 @@ impl MechanicMenu {
                     career.total_earned
                 )),
             Row::submenu("Workshop Settings")
-                .detail(if paid_parts {
-                    "Paid Parts"
+                .detail(if garage_only {
+                    if paid_parts {
+                        "Garage / Paid"
+                    } else {
+                        "Garage Only"
+                    }
                 } else {
-                    "Free Shop"
+                    "Work Anywhere"
                 })
                 .description(
-                    "Configure work duration, prompt radius, paid vs free parts, auto-open hood, dropped panels, and optional wheel crouch.",
+                    "Toggle Garage Only Mode vs Roadside Work Anywhere, garage map blip, walk-around prompts, work duration, and part pricing.",
                 ),
-            Row::action("Cancel Job & Clear Ped Tasks (Unstuck)")
-                .detail("Reset")
+            Row::action("Emergency Reset: Off Duty & Clear Tasks")
+                .detail("Unstuck")
                 .description(
-                    "Cancels any active mechanic job, clears prompts, releases ped tasks, and closes this menu if controls ever feel stuck.",
+                    "Clocks Off Duty, cancels any active job, clears prompts, releases on-foot tasks, and closes this menu.",
                 ),
         ];
         Page::new(
@@ -1072,6 +1441,40 @@ impl MechanicMenu {
             format!("Interactive Mechanic v{MOD_VERSION}"),
             rows,
         )
+    }
+
+    fn build_garages_page(&self, g: &Game<'_>) -> Page {
+        let player_pos = g
+            .player()
+            .ok()
+            .and_then(|p| p.position().ok())
+            .map(to_pt3)
+            .unwrap_or_default();
+        let sorted = garages_sorted_by_distance(player_pos);
+        let nearest = sorted[0];
+
+        let mut rows = vec![
+            Row::action(format!("Teleport to Nearest: {}", nearest.1.name))
+                .detail(format_distance_m(nearest.2))
+                .description(
+                    "Teleports you (and your current vehicle if driving) straight to the closest Leonida Mechanic Garage.",
+                ),
+            Row::action(format!("Set GPS Waypoint: {}", nearest.1.name))
+                .detail(format_distance_m(nearest.2))
+                .description("Marks the nearest Pay 'n' Spray / Auto Shop on your GPS."),
+        ];
+
+        let mut indices = Vec::with_capacity(sorted.len());
+        for (idx, gar, dist) in sorted {
+            indices.push(idx);
+            rows.push(
+                Row::action(gar.name)
+                    .detail(format_distance_m(dist))
+                    .description("Select to teleport straight to this verified Leonida Mechanic Garage."),
+            );
+        }
+        self.state.borrow_mut().sorted_garages = indices;
+        Page::new(PAGE_GARAGES, "Leonida Mechanic Garages (32)", rows)
     }
 
     fn build_diagnostics_page(&self, g: &Game<'_>) -> Page {
@@ -1549,6 +1952,15 @@ impl MechanicMenu {
     fn build_settings_page(&self) -> Page {
         let cfg = self.state.borrow().cfg;
         let rows = vec![
+            Row::toggle("Garage Only Mode (FiveM Realistic)", cfg.garage_only).description(
+                "ON = Must be at one of Leonida's 32 Mechanic Garages & On Duty to take cars apart. OFF = Allow On-Duty roadside work anywhere.",
+            ),
+            Row::toggle("Show Nearest Garage Map Blip", cfg.show_garage_blips).description(
+                "Shows a green car blip on the radar/map for the closest Pay 'n' Spray / Auto Shop.",
+            ),
+            Row::toggle("On-Duty Walk-Around Prompts", cfg.enabled).description(
+                "While On Duty on foot next to a parked car, shows a single [E] / D-Pad Right context prompt.",
+            ),
             Row::action("Repair / Install Duration")
                 .detail(format!("{:.1}s", cfg.work_duration_ms as f32 / 1000.0))
                 .description(
@@ -1581,6 +1993,7 @@ impl MechanicMenu {
         };
         let fresh = match page_id {
             PAGE_MAIN => self.build_main_page(g),
+            PAGE_GARAGES => self.build_garages_page(g),
             PAGE_DIAGNOSTICS => self.build_diagnostics_page(g),
             PAGE_ENGINE => self.build_engine_page(g),
             PAGE_PANELS => self.build_panels_page(g),
@@ -1609,19 +2022,6 @@ impl MenuHandler for MechanicMenu {
         match event {
             Event::Toggled { page, row, on } => {
                 match (page, row) {
-                    (PAGE_MAIN, 0) => {
-                        let mut st = self.state.borrow_mut();
-                        st.cfg.enabled = on;
-                        if !on {
-                            withdraw_all_prompts(g, &mut st);
-                        }
-                        st.save_settings(g);
-                        drop(st);
-                        let _ = g.notify(&format!(
-                            "Interactive Mechanic Walk-Around: {}",
-                            if on { "ON" } else { "OFF" }
-                        ));
-                    }
                     (PAGE_ENGINE, 5) => {
                         if let Some(v) = self.target_vehicle(g) {
                             let _ = v.set_engine_on(on, false, !on);
@@ -1632,22 +2032,45 @@ impl MenuHandler for MechanicMenu {
                             closed |= self.run_op(g, m, &v, MechanicOp::SetBulletproofTyres(on));
                         }
                     }
+                    (PAGE_SETTINGS, 0) => {
+                        let mut st = self.state.borrow_mut();
+                        st.cfg.garage_only = on;
+                        st.save_settings(g);
+                    }
+                    (PAGE_SETTINGS, 1) => {
+                        let mut st = self.state.borrow_mut();
+                        st.cfg.show_garage_blips = on;
+                        if !on {
+                            remove_garage_blip(g, &mut st);
+                        } else {
+                            st.last_blip_check_ms = 0;
+                        }
+                        st.save_settings(g);
+                    }
                     (PAGE_SETTINGS, 2) => {
+                        let mut st = self.state.borrow_mut();
+                        st.cfg.enabled = on;
+                        if !on {
+                            withdraw_all_prompts(g, &mut st);
+                        }
+                        st.save_settings(g);
+                    }
+                    (PAGE_SETTINGS, 5) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.paid_parts = on;
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 3) => {
+                    (PAGE_SETTINGS, 6) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.auto_open_hood = on;
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 4) => {
+                    (PAGE_SETTINGS, 7) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.drop_removed_panels = on;
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 5) => {
+                    (PAGE_SETTINGS, 8) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.play_animations = on;
                         st.save_settings(g);
@@ -1660,26 +2083,61 @@ impl MenuHandler for MechanicMenu {
             }
             Event::Selected { page, row } => {
                 match (page, row) {
-                    // Main submenus & unstuck reset
-                    (PAGE_MAIN, 1) => m.push(self.build_diagnostics_page(g)),
-                    (PAGE_MAIN, 2) => m.push(self.build_engine_page(g)),
-                    (PAGE_MAIN, 3) => m.push(self.build_panels_page(g)),
-                    (PAGE_MAIN, 4) => m.push(self.build_wheels_page(g)),
-                    (PAGE_MAIN, 5) => m.push(self.build_custom_page(g)),
-                    (PAGE_MAIN, 6) => m.push(self.build_work_orders_page(g)),
-                    (PAGE_MAIN, 7) => m.push(self.build_settings_page()),
-                    (PAGE_MAIN, 8) => {
+                    // Main duty toggle, garages, submenus & emergency reset
+                    (PAGE_MAIN, 0) => {
+                        if toggle_mechanic_duty(g, &self.state) {
+                            m.close();
+                            closed = true;
+                        }
+                    }
+                    (PAGE_MAIN, 1) => m.push(self.build_garages_page(g)),
+                    (PAGE_MAIN, 2) => m.push(self.build_diagnostics_page(g)),
+                    (PAGE_MAIN, 3) => m.push(self.build_engine_page(g)),
+                    (PAGE_MAIN, 4) => m.push(self.build_panels_page(g)),
+                    (PAGE_MAIN, 5) => m.push(self.build_wheels_page(g)),
+                    (PAGE_MAIN, 6) => m.push(self.build_custom_page(g)),
+                    (PAGE_MAIN, 7) => m.push(self.build_work_orders_page(g)),
+                    (PAGE_MAIN, 8) => m.push(self.build_settings_page()),
+                    (PAGE_MAIN, 9) => {
+                        let in_car = player_in_vehicle(g);
                         {
                             let mut st = self.state.borrow_mut();
-                            cancel_active_job(g, &mut st, None);
+                            st.on_duty = false;
+                            st.seen_vehicle = None;
+                            cancel_active_job(g, &mut st, None, in_car);
                             withdraw_all_prompts(g, &mut st);
                         }
-                        natives::clear_mechanic_tasks(g);
+                        if !in_car {
+                            natives::clear_mechanic_tasks(g);
+                        }
                         m.close();
                         closed = true;
                         let _ = g.notify(
-                            "Interactive Mechanic: Active job cleared & ped tasks reset.",
+                            "Interactive Mechanic: Clocked Off Duty & cleared tasks cleanly.",
                         );
+                    }
+
+                    // Garages & Teleport
+                    (PAGE_GARAGES, 0) => {
+                        if let Some(&idx) = self.state.borrow().sorted_garages.first() {
+                            teleport_to_garage(g, &self.state, idx);
+                            m.close();
+                            closed = true;
+                        }
+                    }
+                    (PAGE_GARAGES, 1) => {
+                        if let Some(&idx) = self.state.borrow().sorted_garages.first() {
+                            let gar = MECHANIC_GARAGES[idx];
+                            let _ = g.set_waypoint(Vec3::new(gar.x, gar.y, gar.z));
+                            let _ = g.notify(&format!("GPS waypoint set to {}.", gar.name));
+                        }
+                    }
+                    (PAGE_GARAGES, r) if r >= 2 => {
+                        if let Some(&idx) = self.state.borrow().sorted_garages.get(r - 2) {
+                            teleport_to_garage(g, &self.state, idx);
+                            m.close();
+                            closed = true;
+                        }
                     }
 
                     // Diagnostics quick repairs
@@ -1937,14 +2395,14 @@ impl MenuHandler for MechanicMenu {
                         }
                     }
 
-                    // Settings cycle rows
-                    (PAGE_SETTINGS, 0) => {
+                    // Settings cycle rows (rows 3 & 4 after the 3 top toggles)
+                    (PAGE_SETTINGS, 3) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.work_duration_ms = next_duration_step(st.cfg.work_duration_ms);
                         st.cfg = st.cfg.clamped();
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 1) => {
+                    (PAGE_SETTINGS, 4) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.prompt_radius_m = next_radius_step(st.cfg.prompt_radius_m);
                         st.cfg = st.cfg.clamped();
@@ -1976,6 +2434,8 @@ fn load_initial_config(m: &mut Mod) -> MechanicConfig {
         .and_then(|s| s.trim().parse::<f32>().ok())
         .unwrap_or(PROMPT_RADIUS_DEFAULT_M);
     MechanicConfig {
+        garage_only: m.setting_bool(KEY_GARAGE_ONLY).unwrap_or(true),
+        show_garage_blips: m.setting_bool(KEY_SHOW_GARAGE_BLIPS).unwrap_or(true),
         enabled: m.setting_bool(KEY_ENABLED).unwrap_or(true),
         work_duration_ms: dur,
         prompt_radius_m: rad,
@@ -1989,13 +2449,13 @@ fn load_initial_config(m: &mut Mod) -> MechanicConfig {
 
 fn register(m: &mut Mod) {
     m.author("VIper").description(
-        "Interactive walk-around GTA VI mechanic: detach & bolt on individual doors/hood/trunk/tires/windows, rebuild engines, swap custom parts & tunes, and complete paid Customer Work Orders",
+        "Interactive FiveM-style GTA VI mechanic across 32 Leonida garages: clock On Duty, detach & bolt on individual doors/hood/trunk/tires/windows, rebuild engines, swap custom parts & tunes, and complete paid Customer Work Orders",
     );
 
     let cfg = load_initial_config(m);
     let state = Rc::new(RefCell::new(ModState::new(cfg)));
 
-    // Startup heartbeat timer (350 ms) for walk-around prompts, timed jobs & Work Orders.
+    // Startup heartbeat timer (350 ms) — stays 100% idle (zero vehicle queries/prompts) while Off Duty.
     {
         let st_start = state.clone();
         m.on_start(move |g| {
@@ -2004,61 +2464,89 @@ fn register(m: &mut Mod) {
             let id = g.every(HEARTBEAT_MS, move |g2| mechanic_heartbeat(g2, &st_tick));
             st_start.borrow_mut().heartbeat = Some(id);
             viper::log!(
-                "interactive-mechanic v{} ready (walk_around={} duration={}ms radius={:.1}m paid={} wheel_crouch={})",
+                "interactive-mechanic v{} ready (off_duty=true garage_only={} garages={} duration={}ms radius={:.1}m paid={})",
                 MOD_VERSION,
-                st_start.borrow().cfg.enabled,
+                st_start.borrow().cfg.garage_only,
+                MECHANIC_GARAGES.len(),
                 st_start.borrow().cfg.work_duration_ms,
                 st_start.borrow().cfg.prompt_radius_m,
-                st_start.borrow().cfg.paid_parts,
-                st_start.borrow().cfg.play_animations
+                st_start.borrow().cfg.paid_parts
             );
             Ok(())
         });
     }
 
-    // Clean hot-reload unload: stop tasks, remove blips, withdraw prompts, cancel timer.
+    // Clean hot-reload unload: stop tasks (only if on foot!), remove blips, withdraw prompts, cancel timer.
     {
         let st_unload = state.clone();
         m.on_unload(move |g| {
+            let in_car = player_in_vehicle(g);
             {
                 let mut st = st_unload.borrow_mut();
+                st.on_duty = false;
+                st.seen_vehicle = None;
                 if let Some(id) = st.heartbeat.take() {
                     g.cancel(id);
                 }
-                cancel_active_job(g, &mut st, None);
+                cancel_active_job(g, &mut st, None, in_car);
                 withdraw_all_prompts(g, &mut st);
+                remove_garage_blip(g, &mut st);
                 if let Some(wo) = st.work_order.take() {
                     if let Some(b) = wo.blip {
                         let _ = g.remove_blip(b);
                     }
                 }
             }
-            natives::clear_mechanic_tasks(g);
+            if !in_car {
+                natives::clear_mechanic_tasks(g);
+            }
             viper::log!("interactive-mechanic: unloaded cleanly");
             Ok(())
         });
     }
 
-    // Standardized auto-assigned Mod Menu (`F5`-`F12` in Key Bindings, `L3 + R3` on controller).
+    // Standardized auto-assigned Mod Menu (`F5`-`F12` in Key Bindings, controller menu chord).
     m.mod_menu(MechanicMenu {
         state: state.clone(),
     });
 
-    // Single non-conflicting walk-around context prompt: `[E]` / `D-Pad Right`
-    // (never touches X/Square Jump/Reload or LB/L1 Weapon Wheel).
+    // Single non-conflicting On-Duty walk-around context prompt: `[E]` / `D-Pad Right`.
+    // Hard-guarded at execution time so it NEVER fires Off Duty, in a vehicle, or on moving cars.
     {
         let st_p = state.clone();
         m.button_prompt(
             ButtonPrompt::new(PROMPT_PRIMARY, PadButton::Right, Key::E).priority(45),
             move |g| {
-                let picked = st_p
-                    .borrow()
-                    .proximity
-                    .as_ref()
-                    .map(|p| (p.veh, p.prompts.primary_op));
+                if viper::host::any_menu_blocking() {
+                    return Ok(());
+                }
+                let Ok(me) = g.player() else {
+                    return Ok(());
+                };
+                if me.vehicle().ok().flatten().is_some() {
+                    withdraw_all_prompts(g, &mut st_p.borrow_mut());
+                    return Ok(());
+                }
+                let (on_duty, garage_only, picked) = {
+                    let st = st_p.borrow();
+                    (
+                        st.on_duty,
+                        st.cfg.garage_only,
+                        st.proximity.as_ref().map(|p| (p.veh, p.prompts.primary_op)),
+                    )
+                };
+                let Ok(pos) = me.position() else {
+                    return Ok(());
+                };
+                if evaluate_duty_gate(on_duty, garage_only, to_pt3(pos)) != DutyGate::Allowed {
+                    withdraw_all_prompts(g, &mut st_p.borrow_mut());
+                    return Ok(());
+                }
                 if let Some((veh_h, op)) = picked {
                     if let Some(veh) = g.vehicle_from_handle(veh_h) {
-                        let _ = begin_mechanic_op(g, &st_p, &veh, op)?;
+                        if veh.speed().unwrap_or(99.0) < MAX_WORK_VEHICLE_SPEED_MPS {
+                            let _ = begin_mechanic_op(g, &st_p, &veh, op)?;
+                        }
                     }
                 }
                 Ok(())
@@ -2067,6 +2555,14 @@ fn register(m: &mut Mod) {
     }
 
     // Optional unbound hotkeys for players who want direct bindings.
+    {
+        let st_d = state.clone();
+        m.action("toggle_mechanic_duty", Key::None, move |g| {
+            let _ = toggle_mechanic_duty(g, &st_d);
+            Ok(())
+        });
+    }
+
     {
         let st_t = state.clone();
         m.action("toggle_mechanic_mode", Key::None, move |g| {
@@ -2080,7 +2576,7 @@ fn register(m: &mut Mod) {
                 st.cfg.enabled
             };
             g.notify(&format!(
-                "Interactive Mechanic Walk-Around: {}",
+                "Interactive Mechanic Walk-Around Prompts: {}",
                 if on { "ON" } else { "OFF" }
             ))
         });
@@ -2110,27 +2606,34 @@ fn register(m: &mut Mod) {
     {
         let st_u = state.clone();
         m.action("clear_mechanic_tasks", Key::None, move |g| {
+            let in_car = player_in_vehicle(g);
             {
                 let mut st = st_u.borrow_mut();
-                cancel_active_job(g, &mut st, None);
+                st.on_duty = false;
+                st.seen_vehicle = None;
+                cancel_active_job(g, &mut st, None, in_car);
                 withdraw_all_prompts(g, &mut st);
             }
-            natives::clear_mechanic_tasks(g);
-            g.notify("Interactive Mechanic: Active job cleared & ped tasks reset.")
+            if !in_car {
+                natives::clear_mechanic_tasks(g);
+            }
+            g.notify("Interactive Mechanic: Clocked Off Duty & cleared tasks cleanly.")
         });
     }
 
-    // Console commands for diagnostics & quick jobs.
+    // Console commands for diagnostics, duty & garages.
     {
         let st_cmd = state.clone();
         m.command(
             "mechanic_status",
-            "Show Interactive Mechanic config, active job, and Career Stats",
+            "Show Interactive Mechanic duty status, config, and Career Stats",
             move |g, _args| {
                 let st = st_cmd.borrow();
                 let msg = format!(
-                    "Interactive Mechanic v{}: enabled={} dur={}ms rad={:.1}m paid={} | Rank: {} (jobs={} installed={} removed={} earned=${})",
+                    "Interactive Mechanic v{}: on_duty={} garage_only={} prompts={} dur={}ms rad={:.1}m paid={} | Rank: {} (jobs={} installed={} removed={} earned=${})",
                     MOD_VERSION,
+                    st.on_duty,
+                    st.cfg.garage_only,
                     st.cfg.enabled,
                     st.cfg.work_duration_ms,
                     st.cfg.prompt_radius_m,
@@ -2143,6 +2646,41 @@ fn register(m: &mut Mod) {
                 );
                 let _ = g.notify(&msg);
                 Ok(Args(vec![Value::Str(msg)]))
+            },
+        );
+    }
+
+    {
+        let st_cmd = state.clone();
+        m.command(
+            "mechanic_duty",
+            "Toggle Interactive Mechanic On Duty / Off Duty",
+            move |g, _args| {
+                let on = toggle_mechanic_duty(g, &st_cmd);
+                Ok(Args(vec![Value::Str(String::from(if on {
+                    "on_duty"
+                } else {
+                    "off_duty"
+                }))]))
+            },
+        );
+    }
+
+    {
+        let st_cmd = state.clone();
+        m.command(
+            "mechanic_garage",
+            "Teleport to the nearest of Leonida's 32 Mechanic Garages",
+            move |g, _args| {
+                let pos = g
+                    .player()
+                    .ok()
+                    .and_then(|p| p.position().ok())
+                    .map(to_pt3)
+                    .unwrap_or_default();
+                let (idx, gar, _) = nearest_garage(pos);
+                teleport_to_garage(g, &st_cmd, idx);
+                Ok(Args(vec![Value::Str(gar.name.to_string())]))
             },
         );
     }
@@ -2201,15 +2739,22 @@ fn register(m: &mut Mod) {
         let st_cmd = state.clone();
         m.command(
             "mechanic_unstuck",
-            "Cancel active mechanic job, withdraw prompts, and clear ped tasks",
+            "Clock Off Duty, cancel active mechanic job, withdraw prompts, and clear on-foot tasks",
             move |g, _args| {
+                let in_car = player_in_vehicle(g);
                 {
                     let mut st = st_cmd.borrow_mut();
-                    cancel_active_job(g, &mut st, None);
+                    st.on_duty = false;
+                    st.seen_vehicle = None;
+                    cancel_active_job(g, &mut st, None, in_car);
                     withdraw_all_prompts(g, &mut st);
                 }
-                natives::clear_mechanic_tasks(g);
-                let msg = String::from("Interactive Mechanic: cleared active job, prompts & tasks");
+                if !in_car {
+                    natives::clear_mechanic_tasks(g);
+                }
+                let msg = String::from(
+                    "Interactive Mechanic: clocked Off Duty, cleared prompts & tasks",
+                );
                 let _ = g.notify(&msg);
                 Ok(Args(vec![Value::Str(msg)]))
             },
@@ -2224,6 +2769,8 @@ mod tests {
     #[test]
     fn default_config_matches_ui_defaults() {
         let c = MechanicConfig::default();
+        assert!(c.garage_only);
+        assert!(c.show_garage_blips);
         assert!(c.enabled);
         assert_eq!(c.work_duration_ms, 2_500);
         assert!((c.prompt_radius_m - 2.6).abs() < 1e-5);
@@ -2231,6 +2778,13 @@ mod tests {
         assert!(c.auto_open_hood);
         assert!(!c.drop_removed_panels);
         assert!(!c.play_animations);
+    }
+
+    #[test]
+    fn mod_starts_off_duty_by_default() {
+        let st = ModState::new(MechanicConfig::default());
+        assert!(!st.on_duty);
+        assert!(st.cfg.garage_only);
     }
 
     #[test]

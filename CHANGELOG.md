@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.1.0-beta.3
+
+- **CRITICAL FIX — Eliminated Spawn-Into-Vehicle Control Lockout**:
+  - Starts **Off Duty** by default: when Off Duty, the mod performs **zero** background vehicle queries, **zero** native calls, and **zero** button prompts — completely isolating normal driving, missions, and vehicle spawning.
+  - Added a strict **1.0s settle grace (`VEHICLE_SETTLE_MS`)** and stationary check (`speed < 0.8 m/s`) on both vehicle exits and newly appearing vehicle handles so mid-spawn/warping vehicles (e.g., Trainer / Kerosene Spawn & Warp) are **never** touched by a single native during registration.
+  - Fixed `cancel_active_job` to **never** call `clear_mechanic_tasks` / `CLEAR_PED_TASKS` when the player enters or spawns into a vehicle, while instantaneously withdrawing all walk-around prompts on vehicle entry.
+  - Re-verifies On-Duty, on-foot, menu-closed, garage-zone, and stationary-vehicle guards inside the `[E]` / `D-Pad Right` prompt callback itself.
+- **FiveM-Style Mechanic Garages & Go On Duty System (32 Real Leonida Shops)**:
+  - Added all **32 verified GTA VI `1.0.2.1` Pay 'n' Spray & Auto Shops** across Leonida (Ocean Beach, Washington Beach, Downtown, Vice Auto Customs, Rideout Customs, Stockyard Speedshop, Lowballers Customs, Euroform Automotive, Port Gellhorn, Ambrosia, Key Lento, and more).
+  - **Garage Only Mode (`ON` by default)**: Drive to any Mechanic Garage (or use the new **Mechanic Garages & Teleport** menu) and click **Clock On Duty** to begin taking cars apart and repairing them — no more accidentally dismantling your own car when stepping out on the street! Automatically clocks you Off Duty if you drive/walk away (`> 45 m`).
+  - Players who want roadside sandbox repairs can opt out of `Garage Only Mode` in **Workshop Settings** or the VIper Launcher UI.
+  - Added a single clean map blip pointing to the nearest Mechanic Garage (toggleable in Settings) plus instant **Teleport to Nearest Mechanic Garage** (brings your vehicle with you!) and **Set GPS Waypoint** actions.
+
 ## v0.1.0-beta.2
 
 - **CRITICAL FIX — Eliminated PC & Gamepad Control Lockout**:

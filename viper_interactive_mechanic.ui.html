@@ -154,16 +154,38 @@
 <body>
   <div class="header">
     <div class="title">Interactive Mechanic</div>
-    <span class="badge">Walk-Around Parts &bull; Work Orders</span>
+    <span class="badge">32 Garages &bull; On-Duty Parts &bull; Work Orders</span>
   </div>
 
   <div class="card">
-    <div class="section-label">Workshop &amp; Walk-Around</div>
+    <div class="section-label">Garage Duty &amp; Walk-Around</div>
 
     <div class="row">
       <div>
-        <div class="label">Enable Mechanic Walk-Around Prompt</div>
-        <div class="desc">Shows a live context prompt (<code>[E]</code> / <code>D-Pad Right</code>) as you walk around any vehicle's engine, doors, hood, trunk, or tires. Never blocks movement or gamepad controls.</div>
+        <div class="label">Garage Only Mode (FiveM Realistic)</div>
+        <div class="desc">ON (Recommended): You must be at one of Leonida's 32 Pay 'n' Spray / Auto Shops and clocked <strong>On Duty</strong> to take cars apart or accept shop orders. OFF: Allows On-Duty roadside repairs anywhere.</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="garage_only" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="row">
+      <div>
+        <div class="label">Show Nearest Garage Map Blip</div>
+        <div class="desc">Marks the closest Leonida Mechanic Garage on your radar/map so you can drive straight into a bay and clock On Duty.</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="show_garage_blips" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
+
+    <div class="row">
+      <div>
+        <div class="label">Enable On-Duty Walk-Around Prompt</div>
+        <div class="desc">While <strong>On Duty</strong> on foot next to a parked car, shows a single non-conflicting context prompt (<code>[E]</code> / <code>D-Pad Right</code>) for engine, doors, hood, trunk, and tires. Zero background activity while Off Duty or inside any vehicle.</div>
       </div>
       <label class="switch">
         <input type="checkbox" id="enabled" checked />
@@ -244,9 +266,9 @@
 
   <div class="card">
     <p class="note">
-      <strong>Controls:</strong> Open the <strong>Interactive Mechanic</strong> menu with the key assigned in VIper's
-      <strong>Key Bindings</strong> tab (or your controller menu chord). Walk up to any part of a car on foot
-      and press <code>E</code> / <code>D-Pad Right</code> to take parts off or bolt new ones on!
+      <strong>How to Play:</strong> Open the <strong>Interactive Mechanic</strong> menu (Key Bindings tab or controller menu chord),
+      drive or teleport to any of Leonida's <strong>32 Mechanic Garages</strong>, and select <strong>Clock On Duty</strong>.
+      Step out of your car and press <code>E</code> / <code>D-Pad Right</code> near any part to disassemble, repair, or upgrade!
     </p>
   </div>
 
@@ -255,6 +277,8 @@
 <script>
 (function () {
   const BOOL_FIELDS = [
+    ["garage_only", true],
+    ["show_garage_blips", true],
     ["enabled", true],
     ["paid_parts", false],
     ["auto_open_hood", true],

@@ -20,9 +20,21 @@ pub const PROMPT_RADIUS_MIN_M: f32 = 1.2;
 pub const PROMPT_RADIUS_MAX_M: f32 = 5.0;
 pub const PROMPT_RADIUS_DEFAULT_M: f32 = 2.6;
 
+/// Active Mechanic Garage bay radius (meters in XY plane) for clocking On Duty and wrenching.
+pub const GARAGE_WORK_RADIUS_M: f32 = 28.0;
+/// Distance (meters) past which leaving a garage in Garage Only Mode auto-clocks you Off Duty.
+pub const GARAGE_AUTO_OFF_DUTY_RADIUS_M: f32 = 45.0;
+/// Settle grace (ms) after leaving a vehicle OR first seeing a newly spawned vehicle handle so
+/// spawning/warping into a new car is NEVER touched by any native mid-registration.
+pub const VEHICLE_SETTLE_MS: u64 = 1_000;
+/// Maximum vehicle speed (m/s) allowed for walk-around mechanic inspection/prompts.
+pub const MAX_WORK_VEHICLE_SPEED_MPS: f32 = 0.8;
+
 /// Persistent user workshop settings (synced with `viper_interactive_mechanic.ui.html`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MechanicConfig {
+    pub garage_only: bool,
+    pub show_garage_blips: bool,
     pub enabled: bool,
     pub work_duration_ms: u32,
     pub prompt_radius_m: f32,
@@ -35,6 +47,8 @@ pub struct MechanicConfig {
 impl Default for MechanicConfig {
     fn default() -> Self {
         Self {
+            garage_only: true,
+            show_garage_blips: true,
             enabled: true,
             work_duration_ms: WORK_DURATION_DEFAULT_MS,
             prompt_radius_m: PROMPT_RADIUS_DEFAULT_M,
@@ -50,6 +64,169 @@ impl Default for MechanicConfig {
 /// can never get stuck indefinitely.
 pub fn bounded_crouch_ms(work_duration_ms: u32) -> i32 {
     work_duration_ms.clamp(500, 3_500) as i32
+}
+
+/// Pure safety rule: NEVER call `CLEAR_PED_TASKS` when the player is seated inside a vehicle
+/// (e.g., after entering or spawning into a new car), or RAGE aborts the driver/seat task.
+pub fn should_clear_tasks_on_cancel(playing_anim: bool, player_in_vehicle: bool) -> bool {
+    playing_anim && !player_in_vehicle
+}
+
+/// Pure safety gate ensuring mid-spawn, moving, or just-exited vehicles are NEVER touched by
+/// background native snapshots or button prompts.
+pub fn vehicle_ready_for_mechanic(
+    player_in_vehicle: bool,
+    now_ms: u64,
+    last_in_vehicle_ms: u64,
+    veh_first_seen_ms: Option<u64>,
+    veh_speed_mps: f32,
+) -> bool {
+    if player_in_vehicle {
+        return false;
+    }
+    if !veh_speed_mps.is_finite() || veh_speed_mps >= MAX_WORK_VEHICLE_SPEED_MPS {
+        return false;
+    }
+    if last_in_vehicle_ms > 0 && now_ms.saturating_sub(last_in_vehicle_ms) < VEHICLE_SETTLE_MS {
+        return false;
+    }
+    match veh_first_seen_ms {
+        Some(first) => now_ms.saturating_sub(first) >= VEHICLE_SETTLE_MS,
+        None => false,
+    }
+}
+
+/// A verified GTA VI `1.0.2.1` Leonida Pay 'n' Spray or Auto Shop location.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MechanicGarage {
+    pub name: &'static str,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl MechanicGarage {
+    #[cfg(test)]
+    pub const fn pos(&self) -> Pt3 {
+        Pt3::new(self.x, self.y, self.z)
+    }
+
+    pub fn dist_2d(&self, p: Pt3) -> f32 {
+        let dx = p.x - self.x;
+        let dy = p.y - self.y;
+        sqrt_f32(dx * dx + dy * dy)
+    }
+}
+
+/// All 32 verified GTA VI `1.0.2.1` Leonida Pay 'n' Spray & Auto Shops.
+pub const MECHANIC_GARAGES: [MechanicGarage; 32] = [
+    MechanicGarage { name: "Pay 'n' Spray - Ocean Beach", x: 1823.70, y: 917.30, z: 3.90 },
+    MechanicGarage { name: "Pay 'n' Spray - Washington Beach", x: 1488.30, y: 2146.10, z: 5.50 },
+    MechanicGarage { name: "Pay 'n' Spray - Downtown", x: -632.40, y: -252.90, z: 3.00 },
+    MechanicGarage { name: "Pay 'n' Spray - La Perle", x: -1134.30, y: 1208.30, z: 6.70 },
+    MechanicGarage { name: "Pay 'n' Spray - Stockyard", x: -443.70, y: 1766.10, z: 3.10 },
+    MechanicGarage { name: "Pay 'n' Spray - Balsero", x: -1828.90, y: 357.10, z: 3.40 },
+    MechanicGarage { name: "Vice Auto Customs", x: -1611.90, y: 390.00, z: 6.80 },
+    MechanicGarage { name: "Rideout Customs", x: -872.30, y: 975.00, z: 4.80 },
+    MechanicGarage { name: "Stockyard Speedshop", x: -250.40, y: 1957.70, z: 3.50 },
+    MechanicGarage { name: "Lowballers Customs", x: -2243.80, y: 287.40, z: 4.70 },
+    MechanicGarage { name: "Euroform Automotive", x: -1151.40, y: -126.50, z: 3.50 },
+    MechanicGarage { name: "Vice Vinyl", x: -398.70, y: 1686.50, z: 10.30 },
+    MechanicGarage { name: "Pay 'n' Spray - Waxman Island", x: 135.00, y: 289.90, z: 2.90 },
+    MechanicGarage { name: "Pay 'n' Spray - Salton", x: -1572.70, y: -1630.20, z: 3.70 },
+    MechanicGarage { name: "Pay 'n' Spray - Waning Sands", x: 313.10, y: 3752.30, z: 10.00 },
+    MechanicGarage { name: "Pay 'n' Spray - Ambrosia", x: -2703.90, y: 4013.30, z: 24.80 },
+    MechanicGarage { name: "Pay 'n' Spray - Port Gellhorn", x: -6584.70, y: 3905.20, z: 1.50 },
+    MechanicGarage { name: "Pay 'n' Spray - Grassrivers", x: -6302.80, y: -665.80, z: 8.60 },
+    MechanicGarage { name: "Pay 'n' Spray - Hamlet", x: -2965.90, y: -3442.30, z: 9.00 },
+    MechanicGarage { name: "Pay 'n' Spray - Key Lento", x: -2479.00, y: -6044.70, z: 3.10 },
+    MechanicGarage { name: "Coastal Auto Care", x: -3092.30, y: -6616.10, z: 2.40 },
+    MechanicGarage { name: "Pay 'n' Spray - Watson Bay", x: -4980.50, y: -3443.70, z: 4.50 },
+    MechanicGarage { name: "Pay 'n' Spray - Southwind", x: -6428.30, y: -6280.70, z: 3.20 },
+    MechanicGarage { name: "Pay 'n' Spray - West Vice-Dale County", x: -4206.40, y: -264.90, z: 11.10 },
+    MechanicGarage { name: "Capri Classic", x: -6633.10, y: -133.90, z: 7.00 },
+    MechanicGarage { name: "Ledford Motorcycle Workshop", x: -5520.90, y: 6951.80, z: 6.00 },
+    MechanicGarage { name: "Mud Club Auto Repair", x: -3959.20, y: 5004.60, z: 18.40 },
+    MechanicGarage { name: "One-Eyed Willie's Auto Shop", x: -1850.20, y: 5649.40, z: 28.70 },
+    MechanicGarage { name: "Pay 'n' Spray - Grayson", x: -5746.90, y: 6637.10, z: 14.70 },
+    MechanicGarage { name: "Pay 'n' Spray - Millport", x: -1077.50, y: 6522.10, z: 28.70 },
+    MechanicGarage { name: "Wasteland Off-Road", x: -6291.90, y: 4226.60, z: 24.00 },
+    MechanicGarage { name: "Whisler Motorsport", x: -6407.60, y: 2615.10, z: 17.10 },
+];
+
+/// Returns `(index, garage, 2D distance in meters)` for the closest Mechanic Garage to `pos`.
+pub fn nearest_garage(pos: Pt3) -> (usize, &'static MechanicGarage, f32) {
+    let mut best_idx = 0usize;
+    let mut best_dist = MECHANIC_GARAGES[0].dist_2d(pos);
+    for (i, g) in MECHANIC_GARAGES.iter().enumerate().skip(1) {
+        let d = g.dist_2d(pos);
+        if d < best_dist {
+            best_dist = d;
+            best_idx = i;
+        }
+    }
+    (best_idx, &MECHANIC_GARAGES[best_idx], best_dist)
+}
+
+/// Returns the Mechanic Garage the player is currently inside (`<= GARAGE_WORK_RADIUS_M`), if any.
+pub fn active_garage(pos: Pt3) -> Option<(usize, &'static MechanicGarage, f32)> {
+    let (idx, g, d) = nearest_garage(pos);
+    (d <= GARAGE_WORK_RADIUS_M).then_some((idx, g, d))
+}
+
+/// All 32 garages sorted closest-first from `pos`.
+pub fn garages_sorted_by_distance(pos: Pt3) -> Vec<(usize, &'static MechanicGarage, f32)> {
+    let mut list: Vec<(usize, &'static MechanicGarage, f32)> = MECHANIC_GARAGES
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (i, g, g.dist_2d(pos)))
+        .collect();
+    list.sort_by(|a, b| a.2.total_cmp(&b.2));
+    list
+}
+
+/// Result of checking whether mechanic work / prompts are permitted right now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DutyGate {
+    Allowed,
+    OffDuty,
+    OutsideGarage {
+        nearest_idx: usize,
+        nearest_name: &'static str,
+        dist_m: f32,
+    },
+}
+
+/// Pure FiveM-style duty & garage gate:
+/// - Always requires `on_duty == true` (zero background activity when Off Duty!).
+/// - When `garage_only == true` (default), also requires standing inside a Mechanic Garage bay.
+pub fn evaluate_duty_gate(on_duty: bool, garage_only: bool, player_pos: Pt3) -> DutyGate {
+    if !on_duty {
+        return DutyGate::OffDuty;
+    }
+    if garage_only {
+        let (idx, g, dist) = nearest_garage(player_pos);
+        if dist > GARAGE_WORK_RADIUS_M {
+            return DutyGate::OutsideGarage {
+                nearest_idx: idx,
+                nearest_name: g.name,
+                dist_m: dist,
+            };
+        }
+    }
+    DutyGate::Allowed
+}
+
+/// Formats a distance in meters as `"18m"` or `"1.4km"`.
+pub fn format_distance_m(dist_m: f32) -> String {
+    if !dist_m.is_finite() || dist_m < 0.0 {
+        return String::from("0m");
+    }
+    if dist_m >= 1000.0 {
+        format!("{:.1}km", dist_m / 1000.0)
+    } else {
+        format!("{}m", (dist_m + 0.5) as u32)
+    }
 }
 
 impl MechanicConfig {
@@ -1571,5 +1748,75 @@ mod tests {
         assert_eq!(bounded_crouch_ms(2_500), 2_500);
         assert_eq!(bounded_crouch_ms(10_000), 3_500);
         assert!(bounded_crouch_ms(u32::MAX) > 0);
+    }
+
+    #[test]
+    fn off_duty_always_blocks_prompts_and_work() {
+        let ocean = MECHANIC_GARAGES[0].pos();
+        assert_eq!(evaluate_duty_gate(false, true, ocean), DutyGate::OffDuty);
+        assert_eq!(evaluate_duty_gate(false, false, ocean), DutyGate::OffDuty);
+    }
+
+    #[test]
+    fn garage_only_mode_requires_being_inside_a_verified_leonida_garage() {
+        let ocean = MECHANIC_GARAGES[0].pos();
+        assert_eq!(evaluate_duty_gate(true, true, ocean), DutyGate::Allowed);
+        let inside_lot = Pt3::new(ocean.x + 15.0, ocean.y - 10.0, ocean.z);
+        assert_eq!(evaluate_duty_gate(true, true, inside_lot), DutyGate::Allowed);
+
+        let far_street = Pt3::new(ocean.x + 250.0, ocean.y, ocean.z);
+        match evaluate_duty_gate(true, true, far_street) {
+            DutyGate::OutsideGarage { nearest_idx, dist_m, .. } => {
+                assert_eq!(nearest_idx, 0);
+                assert!(dist_m > 200.0);
+            }
+            other => panic!("expected OutsideGarage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn work_anywhere_allows_on_duty_work_outside_garages() {
+        let middle_of_nowhere = Pt3::new(0.0, 0.0, 5.0);
+        assert_eq!(
+            evaluate_duty_gate(true, false, middle_of_nowhere),
+            DutyGate::Allowed
+        );
+    }
+
+    #[test]
+    fn cancel_never_clears_tasks_when_player_is_seated_in_vehicle() {
+        assert!(!should_clear_tasks_on_cancel(true, true));
+        assert!(!should_clear_tasks_on_cancel(false, true));
+        assert!(!should_clear_tasks_on_cancel(false, false));
+        assert!(should_clear_tasks_on_cancel(true, false));
+    }
+
+    #[test]
+    fn vehicle_settle_guard_blocks_newly_spawned_or_moving_vehicles() {
+        // Seated in vehicle -> always blocked.
+        assert!(!vehicle_ready_for_mechanic(true, 10_000, 0, Some(1_000), 0.0));
+        // Just exited a vehicle (< 1000ms ago) -> blocked.
+        assert!(!vehicle_ready_for_mechanic(false, 5_500, 5_000, Some(1_000), 0.0));
+        // Brand-new spawned vehicle (< 1000ms since first seen) -> blocked.
+        assert!(!vehicle_ready_for_mechanic(false, 10_400, 0, Some(10_000), 0.0));
+        // Moving vehicle -> blocked.
+        assert!(!vehicle_ready_for_mechanic(false, 15_000, 0, Some(10_000), 1.5));
+        // On foot, exited > 1s ago, vehicle seen stationary > 1s -> allowed!
+        assert!(vehicle_ready_for_mechanic(false, 15_000, 5_000, Some(10_000), 0.1));
+    }
+
+    #[test]
+    fn all_32_leonida_garages_have_valid_finite_coordinates() {
+        assert_eq!(MECHANIC_GARAGES.len(), 32);
+        for g in MECHANIC_GARAGES {
+            assert!(!g.name.is_empty());
+            assert!(g.x.is_finite() && g.y.is_finite() && g.z.is_finite());
+        }
+        let sorted = garages_sorted_by_distance(MECHANIC_GARAGES[0].pos());
+        assert_eq!(sorted.len(), 32);
+        assert_eq!(sorted[0].0, 0);
+        assert!(sorted[0].2 < 0.01);
+        assert_eq!(format_distance_m(18.2), "18m");
+        assert_eq!(format_distance_m(1450.0), "1.5km");
     }
 }
