@@ -1,4 +1,4 @@
-//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.0-beta.8):
+//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.1-beta.1):
 //! Hands-on FiveM-inspired vehicle mechanic mod for GTA VI `1.0.2.1`.
 //!
 //! Park any vehicle (right outside any of Leonida's 32 Pay 'n' Spray & Auto Shops or anywhere),

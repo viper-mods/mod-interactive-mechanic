@@ -1,7 +1,8 @@
 # Changelog
 
-## v0.1.0-beta.8
+## v0.1.1-beta.1
 
+- Versioning: published as `0.1.1-beta.1` (semver-clean) because `0.1.0-beta.8` sorts *older* than the current stable `0.1.0-beta7` under SemVer (`beta` < `beta7`).
 - **Control-lockout hardening after Trainer vehicle spawns / menu closes**:
   - New global **menu watch**: while ANY VIper menu is up (this mod's or another mod's, e.g. VIPER PRO TRAINER > Vehicles) and for **1.5 s after the last one closes**, Interactive Mechanic is now fully passive — no `[E]` / `D-Pad Right` world prompt, no carry prompt, no vehicle natives. Previously only *our own* menu had a 1 s cooldown, so right after a Trainer menu closed (the exact moment a spawned car appears and the player is warped into it, and while the menu host is still handing the controls back to the game) the mod could immediately scan the new car and put its prompt up.
   - The 1.0 s new-vehicle settle timer now restarts whenever a menu was open, so a car spawned from a menu is never touched mid-spawn/warp.
