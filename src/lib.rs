@@ -1,15 +1,16 @@
-//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.0-beta.4):
+//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.0-beta.5):
 //! Hands-on FiveM-inspired vehicle mechanic mod for GTA VI `1.0.2.1`.
 //!
-//! Park any vehicle, step out on foot, and lift the hood (`[E]` / `D-Pad Right` at the front hood,
-//! or pop the hood via VIper Trainer / any mod) to activate **Hood-Up Auto-Mechanic Mode**
-//! automatically! Walk around the car by GTA VI skeleton bone proximity (Engine Bay, Hood, Doors,
-//! Trunk, Wheels/Tires, Windows, Exhaust) to physically detach and bolt on brand-new individual
-//! panels with surgical state preservation, unbolt/mount individual tires or upgrade to bulletproof
-//! tires, rebuild smoking engines, tune ECU stages, install/remove live native vehicle custom parts
-//! right outside the car, wash & respray, and complete paid Customer Work Orders across all 32
-//! verified Leonida Pay 'n' Spray & Auto Shops. Close the hood or enter any vehicle to exit cleanly
-//! with zero prompts and zero background native calls while driving or spawning vehicles.
+//! Park any vehicle (right outside any of Leonida's 32 Pay 'n' Spray & Auto Shops or anywhere),
+//! step out on foot, and lift the hood (`[E]` / `D-Pad Right` at the front hood, or pop the hood
+//! via VIper Trainer / any mod) to activate **Hood-Up Auto-Mechanic Mode** automatically!
+//! Detach doors, hood, trunk, or tires right into your hands (holding real verified GTA VI 3D car
+//! part props!), or open **Choose Part for Current Bone** to pick specific replacement panels,
+//! ECU/Turbo stages, respray colors, and live native GTA VI custom items — carry the physical part
+//! in your hands and walk up to the matching car bone to bolt it on! Persistent per-vehicle
+//! detached-part tracking guarantees removed parts can ALWAYS be reinstalled even after closing &
+//! reopening the hood. Close the hood or enter any vehicle to finish cleanly with zero prop leaks
+//! and zero background native calls while driving or spawning vehicles.
 
 #![cfg_attr(not(test), no_std)]
 #![cfg_attr(test, allow(dead_code))]
@@ -34,14 +35,16 @@ use viper::{
 };
 
 use crate::core_logic::{
-    active_garage, bounded_crouch_ms, evaluate_vehicle_mechanic_gate, format_distance_m,
-    format_progress_bar, garages_sorted_by_distance, group_custom_slots, is_standing_at_front_hood,
-    nearest_garage, prompts_for_zone, resolve_closest_zone, should_clear_tasks_on_cancel,
-    vehicle_ready_for_mechanic, CareerStats, DoorSlot, DutyGate, JobTier, MechanicConfig,
-    MechanicOp, Pt3, SurgicalRestorePlan, TuneStage, VehicleDiagnostics, WheelSlot, WindowSlot,
-    WorkOrderProgress, ZoneHit, ZonePrompts, GARAGE_AUTO_OFF_DUTY_RADIUS_M, HOOD_OPEN_THRESHOLD,
-    MAX_WORK_VEHICLE_SPEED_MPS, MECHANIC_GARAGES, PROMPT_RADIUS_DEFAULT_M, RESPRAY_PRESETS,
-    TUNE_STAGES, WORK_DURATION_DEFAULT_MS,
+    active_garage, bounded_crouch_ms, carry_part_label, carry_spec_for_op,
+    evaluate_vehicle_mechanic_gate, format_distance_m, format_progress_bar,
+    garages_sorted_by_distance, group_custom_slots, is_standing_at_front_hood, nearest_garage,
+    prompts_for_zone, resolve_closest_zone, should_clear_tasks_on_cancel,
+    vehicle_ready_for_mechanic, CareerStats, CarryPropSpec, DetachedParts, DoorSlot, DutyGate,
+    JobTier, MechanicConfig, MechanicOp, Pt3, SurgicalRestorePlan, TuneStage, VehicleDiagnostics,
+    VehiclePartZone, WheelSlot, WindowSlot, WorkOrderProgress, ZoneHit, ZonePrompts,
+    GARAGE_AUTO_OFF_DUTY_RADIUS_M, HOOD_OPEN_THRESHOLD, MAX_WORK_VEHICLE_SPEED_MPS,
+    MECHANIC_GARAGES, PROMPT_RADIUS_DEFAULT_M, RESPRAY_PRESETS, TUNE_STAGES,
+    WORK_DURATION_DEFAULT_MS,
 };
 
 #[cfg(not(test))]
@@ -50,6 +53,7 @@ viper::register!(register);
 const MOD_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // Persistent `[mod]` settings keys (synced with `viper_interactive_mechanic.ui.html`).
+const KEY_CARRY_PROPS: &str = "carry_props";
 const KEY_HOOD_AUTO_MODE: &str = "hood_auto_mode";
 const KEY_GARAGE_ONLY: &str = "garage_only";
 const KEY_SHOW_GARAGE_BLIPS: &str = "show_garage_blips";
@@ -87,6 +91,10 @@ const PAGE_RESPRAY: u32 = 8;
 const PAGE_WORK_ORDERS: u32 = 9;
 const PAGE_SETTINGS: u32 = 10;
 const PAGE_GARAGES: u32 = 11;
+const PAGE_BONE_PICKER: u32 = 12;
+
+/// Maximum time (ms) to wait for a carry prop model to stream before falling back gracefully.
+const PROP_STREAM_TIMEOUT_MS: u64 = 2_500;
 
 // Curated step presets for cycling menu rows (synced with launcher UI sliders).
 const DURATION_STEPS_MS: [u32; 8] = [500, 1000, 1500, 2000, 2500, 3500, 5000, 7500];
@@ -122,10 +130,62 @@ struct PendingOrderSpawn {
     started_ms: u64,
 }
 
-/// Cached live proximity target for `[E]`/`(X)` and `[G]`/`(LB)` context prompts.
+/// Cached live proximity target for `[E]` / `D-Pad Right` context prompt.
 struct ProximityTarget {
     veh: ScriptHandle,
     prompts: ZonePrompts,
+}
+
+/// Active physical car part being carried in the player's hands (FiveM `jim-mechanic` style).
+struct CarriedPart {
+    target_veh: ScriptHandle,
+    target_zone: VehiclePartZone,
+    /// `Some(op)` = can be fitted/bolted onto `target_veh` when walking up to `target_zone`.
+    fit_op: Option<MechanicOp>,
+    /// True when carrying a part just detached from the car (walk away > 2.8m to set down,
+    /// or walk back to the car to re-mount!).
+    is_removed_scrap: bool,
+    label: String,
+    prop_spec: CarryPropSpec,
+    /// Attached 3D GTA VI object handle once streamed & spawned.
+    prop_handle: Option<ScriptHandle>,
+    streaming_started_ms: u64,
+    prop_spawn_done: bool,
+    anim_started: bool,
+    subtitle: Option<Subtitle>,
+}
+
+/// What pressing `[E]` / `D-Pad Right` should do while carrying a part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CarryPromptAction {
+    FitAtBone,
+    SetDownScrap,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MainRowAction {
+    DropCarried,
+    ToggleDuty,
+    BonePicker,
+    Garages,
+    Diagnostics,
+    Engine,
+    Panels,
+    Wheels,
+    Custom,
+    WorkOrders,
+    Settings,
+    EmergencyReset,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BonePickerAction {
+    Op(MechanicOp),
+    OpenCustomSlots,
+    OpenRespray,
+    OpenPanels,
+    OpenWheels,
+    None,
 }
 
 /// Row action descriptor for dynamic pages so row-index dispatch is 100% deterministic & zero-drift.
@@ -150,7 +210,6 @@ enum WorkOrderRowAction {
 struct ModState {
     cfg: MechanicConfig,
     /// FiveM-style Mechanic Duty status — ALWAYS starts `false` (Off Duty) on startup!
-    /// While Off Duty, ZERO vehicle queries, ZERO native calls, and ZERO button prompts run.
     on_duty: bool,
     /// Nearest-garage map blip `(garage_idx, Blip)` when `cfg.show_garage_blips` is enabled.
     garage_blip: Option<(usize, Blip)>,
@@ -163,6 +222,16 @@ struct ModState {
     hood_notified_veh: Option<ScriptHandle>,
     /// Last Mechanic Garage index for which we showed the one-time arrival hint toast.
     last_announced_garage: Option<usize>,
+    /// Persistent per-vehicle detached parts map (NEVER cleared on hood close/reopen or Off Duty;
+    /// evicted only when the vehicle handle no longer exists in the world!).
+    detached_by_veh: Vec<(ScriptHandle, DetachedParts)>,
+    /// Active carried car-part prop in the player's hands (if any).
+    carried: Option<CarriedPart>,
+    /// Action bound to `[E]` / `D-Pad Right` while `carried` is `Some`.
+    carry_prompt_action: Option<CarryPromptAction>,
+    /// Lazily probed GTA VI carry anim dict/clip (`DOES_ANIM_DICT_EXIST`).
+    carry_anim_probed: bool,
+    carry_anim_dict_clip: Option<(u32, u32)>,
     career: CareerStats,
     career_loaded: bool,
     heartbeat: Option<TaskId>,
@@ -173,6 +242,8 @@ struct ModState {
     /// Selected vehicle customisation slot for `PAGE_CUSTOM_ITEMS`.
     selected_custom_slot: u32,
     /// Dynamic row maps for menu dispatch.
+    main_actions: Vec<MainRowAction>,
+    bone_picker_actions: Vec<BonePickerAction>,
     panel_actions: Vec<PanelRowAction>,
     work_order_actions: Vec<WorkOrderRowAction>,
     listed_custom_items: Vec<(u32, bool)>,
@@ -195,6 +266,11 @@ impl ModState {
             seen_vehicle: None,
             hood_notified_veh: None,
             last_announced_garage: None,
+            detached_by_veh: Vec::new(),
+            carried: None,
+            carry_prompt_action: None,
+            carry_anim_probed: false,
+            carry_anim_dict_clip: None,
             career: CareerStats::default(),
             career_loaded: false,
             heartbeat: None,
@@ -203,6 +279,8 @@ impl ModState {
             work_order: None,
             pending_spawn: None,
             selected_custom_slot: 0,
+            main_actions: Vec::new(),
+            bone_picker_actions: Vec::new(),
             panel_actions: Vec::new(),
             work_order_actions: Vec::new(),
             listed_custom_items: Vec::new(),
@@ -211,6 +289,29 @@ impl ModState {
             job_seed: 0,
             cached_model_name: None,
         }
+    }
+
+    fn tracked_for(&self, h: ScriptHandle) -> Option<DetachedParts> {
+        self.detached_by_veh
+            .iter()
+            .find(|(vh, _)| *vh == h)
+            .map(|(_, d)| *d)
+    }
+
+    fn tracked_mut(&mut self, h: ScriptHandle) -> &mut DetachedParts {
+        if let Some(pos) = self.detached_by_veh.iter().position(|(vh, _)| *vh == h) {
+            return &mut self.detached_by_veh[pos].1;
+        }
+        if self.detached_by_veh.len() >= 32 {
+            self.detached_by_veh.remove(0);
+        }
+        self.detached_by_veh.push((h, DetachedParts::default()));
+        &mut self.detached_by_veh.last_mut().unwrap().1
+    }
+
+    fn prune_dead_detached(&mut self, g: &Game<'_>) {
+        self.detached_by_veh
+            .retain(|(vh, d)| !d.is_empty() && g.vehicle_from_handle(*vh).is_some());
     }
 
     fn load_career_once(&mut self, g: &Game<'_>) {
@@ -235,6 +336,7 @@ impl ModState {
 
     fn save_settings(&self, g: &Game<'_>) {
         let s = g.settings();
+        let _ = s.set(KEY_CARRY_PROPS, self.cfg.carry_props);
         let _ = s.set(KEY_HOOD_AUTO_MODE, self.cfg.hood_auto_mode);
         let _ = s.set(KEY_GARAGE_ONLY, self.cfg.garage_only);
         let _ = s.set(KEY_SHOW_GARAGE_BLIPS, self.cfg.show_garage_blips);
@@ -302,13 +404,216 @@ fn player_in_vehicle(g: &Game<'_>) -> bool {
 }
 
 /// Fast read-only check: is this vehicle's hood (door 4) open (`> 0.15`) or detached/broken?
-fn hood_is_open_or_missing(g: &Game<'_>, veh: &Vehicle<'_>) -> bool {
+/// Merges persistent tracked detached hood state so closing/reopening NEVER loses it.
+fn hood_is_open_or_missing(g: &Game<'_>, state: &Rc<RefCell<ModState>>, veh: &Vehicle<'_>) -> bool {
     if veh.door_open_ratio(Door::Hood).unwrap_or(0.0) > HOOD_OPEN_THRESHOLD {
         return true;
     }
-    veh.handle()
+    let Ok(h) = veh.handle() else {
+        return false;
+    };
+    if state
+        .borrow()
+        .tracked_for(h)
+        .is_some_and(|t| t.doors[DoorSlot::Hood.index()])
+    {
+        return true;
+    }
+    natives::is_door_broken(g, h, DoorSlot::Hood)
+}
+
+/// Captures live vehicle diagnostics merged with persistent `detached_by_veh` state so previously
+/// detached doors, hood, trunk, tires, and windows ALWAYS show `Install New ...` even after
+/// closing and reopening the hood!
+fn snapshot_tracked(
+    g: &Game<'_>,
+    state: &Rc<RefCell<ModState>>,
+    veh: &Vehicle<'_>,
+) -> VehicleDiagnostics {
+    let tracked = veh
+        .handle()
         .ok()
-        .is_some_and(|h| natives::is_door_broken(g, h, DoorSlot::Hood))
+        .and_then(|h| state.borrow().tracked_for(h));
+    natives::snapshot_vehicle_with_tracked(g, veh, tracked.as_ref())
+}
+
+// =================================================================================================
+// Physical Prop Carry-to-Fit System (FiveM jim-mechanic / jg-mechanic Style)
+// =================================================================================================
+
+/// Detaches & deletes any active carried prop, stops ONLY the secondary carry anim (safe even when
+/// seated in a vehicle!), and clears carry HUD state.
+fn clear_carried_part(g: &Game<'_>, st: &mut ModState, reason: Option<&str>) {
+    st.carry_prompt_action = None;
+    let dict_clip = st.carry_anim_dict_clip;
+    if let Some(c) = st.carried.take() {
+        if let Some(sub) = c.subtitle {
+            g.remove_subtitle(sub);
+        }
+        if let Some(prop_h) = c.prop_handle {
+            natives::detach_and_delete_prop(g, prop_h);
+        }
+        if c.anim_started {
+            natives::stop_carry_anim(g, dict_clip);
+        }
+        if let Some(msg) = reason {
+            let _ = g.notify(msg);
+        }
+    }
+}
+
+/// Attempts to spawn & attach the carried prop model to the player's torso (`SKEL_SPINE3`).
+/// Returns `true` once attached (or when streaming times out cleanly after `PROP_STREAM_TIMEOUT_MS`).
+fn try_attach_carried_prop(g: &Game<'_>, c: &mut CarriedPart, now: u64) -> bool {
+    if c.prop_spawn_done {
+        return true;
+    }
+    let model = Model::from_hash(c.prop_spec.model_hash);
+    let loaded = g.request_model(model).unwrap_or(false);
+    if !loaded {
+        if now.saturating_sub(c.streaming_started_ms) >= PROP_STREAM_TIMEOUT_MS {
+            c.prop_spawn_done = true; // Graceful timeout: player can still walk up & fit the part!
+            return true;
+        }
+        return false;
+    }
+    let Ok(me) = g.player() else { return false };
+    let Ok(ped_h) = me.entity().handle() else {
+        return false;
+    };
+    let Ok(pos) = me.position() else { return false };
+    let heading = me.heading().unwrap_or(0.0);
+    if let Ok(obj) = g.spawn_object(model, pos, heading) {
+        if let Ok(obj_h) = obj.entity().handle() {
+            let _ = natives::attach_carry_prop(
+                g,
+                obj_h,
+                ped_h,
+                c.prop_spec.offset,
+                c.prop_spec.rot_deg,
+            );
+            c.prop_handle = Some(obj_h);
+        }
+    }
+    c.prop_spawn_done = true;
+    true
+}
+
+/// Puts a real 3D GTA VI car-part prop into the player's hands so they walk up to the matching
+/// vehicle bone and press `[E] / D-Pad Right` to bolt it on (or carry a removed part away).
+fn start_carrying_part(
+    g: &Game<'_>,
+    state: &Rc<RefCell<ModState>>,
+    veh: &Vehicle<'_>,
+    op: MechanicOp,
+    is_removed_scrap: bool,
+) -> Result<()> {
+    let veh_h = veh.handle()?;
+    let (prop_spec, target_zone) = carry_spec_for_op(op);
+    let fit_op = if is_removed_scrap {
+        match op {
+            MechanicOp::DetachDoor(slot) => Some(MechanicOp::InstallDoor(slot)),
+            MechanicOp::RemoveTyre(slot) => Some(MechanicOp::MountTyre(slot)),
+            MechanicOp::RemoveWindow(slot) => Some(MechanicOp::InstallWindow(slot)),
+            _ => None,
+        }
+    } else {
+        Some(op)
+    };
+    let label = carry_part_label(op);
+    let now = g.now_ms();
+
+    // Probe carry anim dict lazily once via DOES_ANIM_DICT_EXIST.
+    let anim_dc = {
+        let probed = state.borrow().carry_anim_probed;
+        if !probed {
+            let found = natives::probe_carry_anim(g);
+            let mut st = state.borrow_mut();
+            st.carry_anim_probed = true;
+            st.carry_anim_dict_clip = found;
+            found
+        } else {
+            state.borrow().carry_anim_dict_clip
+        }
+    };
+
+    {
+        let mut st = state.borrow_mut();
+        clear_carried_part(g, &mut st, None);
+        withdraw_all_prompts(g, &mut st);
+    }
+
+    let mut carried = CarriedPart {
+        target_veh: veh_h,
+        target_zone,
+        fit_op,
+        is_removed_scrap,
+        label: label.clone(),
+        prop_spec,
+        prop_handle: None,
+        streaming_started_ms: now,
+        prop_spawn_done: false,
+        anim_started: false,
+        subtitle: None,
+    };
+
+    let _ = try_attach_carried_prop(g, &mut carried, now);
+    if let Some((dh, ch)) = anim_dc {
+        if natives::try_play_carry_anim(g, dh, ch) {
+            carried.anim_started = true;
+        }
+    }
+
+    let msg = if is_removed_scrap {
+        format!(
+            "Holding removed {label} — walk away to Set Down ([E]/Right), or back to {} to Re-Mount!",
+            target_zone.label()
+        )
+    } else {
+        format!(
+            "Carrying {label} — walk to {} & press [E] / D-Pad Right to fit!",
+            target_zone.label()
+        )
+    };
+    carried.subtitle = g.subtitle(&msg, 900).ok();
+    let _ = g.notify(&msg);
+
+    state.borrow_mut().carried = Some(carried);
+    Ok(())
+}
+
+/// Computes world position of a target vehicle zone for carry-to-fit proximity.
+fn zone_world_anchor(g: &Game<'_>, veh: &Vehicle<'_>, zone: VehiclePartZone) -> Option<Pt3> {
+    let v_pos = to_pt3(veh.position().ok()?);
+    let [r, f, u] = veh.basis().ok()?;
+    let basis = [to_pt3(r), to_pt3(f), to_pt3(u)];
+    let local = match zone {
+        VehiclePartZone::EngineBay => (0.0, 2.0, 0.35),
+        VehiclePartZone::Door(s) => s.local_fallback(),
+        VehiclePartZone::Wheel(w) => w.local_fallback(),
+        VehiclePartZone::Exhaust => (0.0, -2.2, 0.15),
+        VehiclePartZone::BodyExterior => (0.0, 0.0, 0.3),
+    };
+    let [right, fwd, up] = basis;
+    let fallback = v_pos
+        .add(right.scale(local.0))
+        .add(fwd.scale(local.1))
+        .add(up.scale(local.2));
+    if matches!(zone, VehiclePartZone::BodyExterior) {
+        return Some(v_pos);
+    }
+    let h = veh.handle().ok()?;
+    let bone_opt = match zone {
+        VehiclePartZone::EngineBay => natives::bone_world_pos(g, h, "engine"),
+        VehiclePartZone::Wheel(w) => natives::bone_world_pos(g, h, w.bone_name()),
+        VehiclePartZone::Exhaust => natives::bone_world_pos(g, h, "exhaust"),
+        VehiclePartZone::Door(_) | VehiclePartZone::BodyExterior => None,
+    };
+    Some(
+        bone_opt
+            .filter(|p| p.is_nonzero() && p.dist(v_pos) <= crate::core_logic::MAX_TRUSTED_BONE_OFFSET_M)
+            .unwrap_or(fallback),
+    )
 }
 
 /// Checks whether mechanic work (`op`) on `veh` is permitted right now:
@@ -337,7 +642,7 @@ fn ensure_vehicle_work_allowed(
         op,
         MechanicOp::OpenDoor(DoorSlot::Hood) | MechanicOp::CloseDoor(DoorSlot::Hood)
     );
-    let hood_ready = is_hood_toggle || (hood_auto_mode && hood_is_open_or_missing(g, veh));
+    let hood_ready = is_hood_toggle || (hood_auto_mode && hood_is_open_or_missing(g, state, veh));
     match evaluate_vehicle_mechanic_gate(
         on_duty || is_hood_toggle,
         hood_auto_mode,
@@ -405,6 +710,7 @@ fn toggle_mechanic_duty(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> bool {
         let mut st = state.borrow_mut();
         st.on_duty = false;
         st.seen_vehicle = None;
+        clear_carried_part(g, &mut st, None);
         cancel_active_job(g, &mut st, None, in_car);
         withdraw_all_prompts(g, &mut st);
         drop(st);
@@ -458,6 +764,7 @@ fn teleport_to_garage(g: &Game<'_>, state: &Rc<RefCell<ModState>>, idx: usize) {
     {
         let mut st = state.borrow_mut();
         st.seen_vehicle = None;
+        clear_carried_part(g, &mut st, None);
         withdraw_all_prompts(g, &mut st);
         cancel_active_job(g, &mut st, None, in_car.is_some());
     }
@@ -594,7 +901,7 @@ fn execute_op_now(
     let h = veh.handle()?;
     let cfg = state.borrow().cfg;
     let charged = check_and_charge_cost(g, &cfg, op)?;
-    let before = natives::snapshot_vehicle(g, &veh);
+    let before = snapshot_tracked(g, state, &veh);
 
     match op {
         MechanicOp::OpenDoor(slot) => {
@@ -628,9 +935,15 @@ fn execute_op_now(
         }
         MechanicOp::DetachDoor(slot) => {
             natives::set_door_broken(g, h, slot, !cfg.drop_removed_panels);
-            let mut st = state.borrow_mut();
-            st.career.parts_removed = st.career.parts_removed.saturating_add(1);
-            st.save_career(g);
+            {
+                let mut st = state.borrow_mut();
+                st.tracked_mut(h).mark_door_detached(slot);
+                st.career.parts_removed = st.career.parts_removed.saturating_add(1);
+                st.save_career(g);
+            }
+            if cfg.carry_props && !cfg.drop_removed_panels && !player_in_vehicle(g) {
+                let _ = start_carrying_part(g, state, &veh, op, true);
+            }
         }
         MechanicOp::InstallDoor(slot) => {
             let plan = SurgicalRestorePlan::for_single_door_install(&before, slot);
@@ -644,6 +957,7 @@ fn execute_op_now(
                 Ok(())
             });
             let mut st = state.borrow_mut();
+            st.tracked_mut(h).mark_door_installed(slot);
             st.career.parts_installed = st.career.parts_installed.saturating_add(1);
             st.save_career(g);
         }
@@ -652,19 +966,27 @@ fn execute_op_now(
                 let _ = veh.set_tyres_can_burst(true);
             }
             let _ = veh.burst_tyre(natives::wheel_to_sdk(slot), true, 1000.0);
-            let mut st = state.borrow_mut();
-            st.career.parts_removed = st.career.parts_removed.saturating_add(1);
-            st.save_career(g);
+            {
+                let mut st = state.borrow_mut();
+                st.tracked_mut(h).mark_tyre_removed(slot);
+                st.career.parts_removed = st.career.parts_removed.saturating_add(1);
+                st.save_career(g);
+            }
+            if cfg.carry_props && !player_in_vehicle(g) {
+                let _ = start_carrying_part(g, state, &veh, op, true);
+            }
         }
         MechanicOp::MountTyre(slot) => {
             let _ = veh.fix_tyre(natives::wheel_to_sdk(slot));
             let mut st = state.borrow_mut();
+            st.tracked_mut(h).mark_tyre_mounted(slot);
             st.career.parts_installed = st.career.parts_installed.saturating_add(1);
             st.save_career(g);
         }
         MechanicOp::MountAllTyres => {
             natives::fix_all_tyres(&veh);
             let mut st = state.borrow_mut();
+            st.tracked_mut(h).mark_all_tyres_mounted();
             st.career.parts_installed = st.career.parts_installed.saturating_add(4);
             st.save_career(g);
         }
@@ -673,6 +995,7 @@ fn execute_op_now(
             if on {
                 natives::fix_all_tyres(&veh);
                 let mut st = state.borrow_mut();
+                st.tracked_mut(h).mark_all_tyres_mounted();
                 st.career.parts_installed = st.career.parts_installed.saturating_add(1);
                 st.save_career(g);
             }
@@ -680,6 +1003,7 @@ fn execute_op_now(
         MechanicOp::RemoveWindow(slot) => {
             natives::remove_window(g, h, slot);
             let mut st = state.borrow_mut();
+            st.tracked_mut(h).mark_window_removed(slot);
             st.career.parts_removed = st.career.parts_removed.saturating_add(1);
             st.save_career(g);
         }
@@ -694,6 +1018,7 @@ fn execute_op_now(
                 Ok(())
             });
             let mut st = state.borrow_mut();
+            st.tracked_mut(h).mark_window_installed(slot);
             st.career.parts_installed = st.career.parts_installed.saturating_add(1);
             st.save_career(g);
         }
@@ -729,6 +1054,7 @@ fn execute_op_now(
             let _ = veh.set_dirt(0.0);
             natives::unlock_vehicle_no_key(g, h);
             let mut st = state.borrow_mut();
+            st.tracked_mut(h).clear_all();
             st.career.parts_installed = st.career.parts_installed.saturating_add(3);
             st.save_career(g);
         }
@@ -748,6 +1074,8 @@ fn execute_op_now(
             st.save_career(g);
         }
         MechanicOp::ToggleCustomItem { hash, install } => {
+            // Standard GTA V / FiveM / GTA VI requirement: ensure mod kit 0 before mutating mods.
+            natives::ensure_mod_kit(g, h);
             if install {
                 veh.add_custom_item(hash)?;
                 let mut st = state.borrow_mut();
@@ -995,13 +1323,16 @@ fn setup_damaged_customer_car(
     for &door in tier.doors_to_break() {
         if natives::does_door_exist(g, h, door) {
             natives::set_door_broken(g, h, door, true);
+            state.borrow_mut().tracked_mut(h).mark_door_detached(door);
         }
     }
     for &wheel in tier.tyres_to_burst() {
         let _ = veh.burst_tyre(natives::wheel_to_sdk(wheel), true, 1000.0);
+        state.borrow_mut().tracked_mut(h).mark_tyre_removed(wheel);
     }
     for &win in tier.windows_to_remove() {
         natives::remove_window(g, h, win);
+        state.borrow_mut().tracked_mut(h).mark_window_removed(win);
     }
 
     let blip = g.add_blip_on_vehicle(BlipType::CAR, veh).ok();
@@ -1049,7 +1380,7 @@ fn check_work_order_completion(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
         return;
     };
 
-    let diag = natives::snapshot_vehicle(g, &veh);
+    let diag = snapshot_tracked(g, state, &veh);
     let prog = WorkOrderProgress::evaluate(&diag);
     if !prog.is_complete() {
         return;
@@ -1117,7 +1448,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         };
         if should_announce {
             let _ = g.notify(&format!(
-                "{} — park, step out & press [E] / D-Pad Right at the front hood (or open the Mechanic menu)!",
+                "{} — park right outside the bay (driving inside triggers vanilla Pay 'n' Spray) & press [E] / D-Pad Right at the front hood to start!",
                 gar.name
             ));
         }
@@ -1125,22 +1456,28 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         state.borrow_mut().last_announced_garage = None;
     }
 
-    // 1. INSTANT VEHICLE-ENTRY / SPAWN-INTO-VEHICLE SAFETY GUARD:
-    // Whenever the player enters OR spawns into ANY vehicle, immediately withdraw all prompts,
-    // record exit-grace timestamp, and cancel any active walk-around job WITHOUT calling
-    // CLEAR_PED_TASKS on the seated driver. ZERO vehicle queries or natives while driving/spawning!
-    if me.vehicle().ok().flatten().is_some() {
+    // 1. INSTANT VEHICLE-ENTRY / SPAWN-INTO-VEHICLE / DEATH SAFETY GUARD:
+    // Whenever the player enters OR spawns into ANY vehicle (or dies), immediately drop & delete
+    // any carried prop (stopping ONLY the secondary anim, NEVER calling CLEAR_PED_TASKS on a
+    // seated driver!), withdraw all prompts, and cancel any active walk-around job.
+    if me.vehicle().ok().flatten().is_some() || !me.is_alive() {
+        let in_car = me.vehicle().ok().flatten().is_some();
         let mut auto_off = false;
         {
             let mut st = state.borrow_mut();
-            st.last_in_vehicle_ms = now;
+            if in_car {
+                st.last_in_vehicle_ms = now;
+            }
             st.seen_vehicle = None;
             st.hood_notified_veh = None;
+            if st.carried.is_some() {
+                clear_carried_part(g, &mut st, None);
+            }
             if st.proximity.is_some() {
                 withdraw_all_prompts(g, &mut st);
             }
             if st.active_job.is_some() {
-                cancel_active_job(g, &mut st, None, true);
+                cancel_active_job(g, &mut st, None, in_car);
             }
             if st.on_duty && st.cfg.garage_only {
                 let (_, _, dist) = nearest_garage(player_pos);
@@ -1155,6 +1492,9 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         }
         return Ok(Flow::Continue);
     }
+
+    // Evict dead vehicle handles from persistent DetachedParts map (never clears live vehicles!).
+    state.borrow_mut().prune_dead_detached(g);
 
     // 2. Poll pending Customer Work Order vehicle spawn across ModelStreaming.
     let pending = state.borrow().pending_spawn.as_ref().map(|p| {
@@ -1235,6 +1575,124 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
 
     if let Some((veh_h, op)) = job_done {
         let _ = execute_op_now(g, state, veh_h, op);
+        return Ok(Flow::Continue);
+    }
+
+    // 3b. Active Physical Carry-to-Fit Loop (FiveM jim-mechanic style):
+    // Streams & attaches the 3D prop, maintains upper-body carry anim, and shows Fit / Set Down prompt.
+    let has_carried = state.borrow().carried.is_some();
+    if has_carried {
+        let menu_open = viper::host::any_menu_blocking();
+        let (target_veh_h, target_zone, fit_op, is_scrap, label, anim_dc, anim_started, radius) = {
+            let mut st = state.borrow_mut();
+            let anim_dc = st.carry_anim_dict_clip;
+            let radius = st.cfg.prompt_radius_m;
+            if let Some(c) = st.carried.as_mut() {
+                let _ = try_attach_carried_prop(g, c, now);
+                (
+                    c.target_veh,
+                    c.target_zone,
+                    c.fit_op,
+                    c.is_removed_scrap,
+                    c.label.clone(),
+                    anim_dc,
+                    c.anim_started,
+                    radius,
+                )
+            } else {
+                return Ok(Flow::Continue);
+            }
+        };
+
+        if !anim_started {
+            if let Some((dh, ch)) = anim_dc {
+                if natives::try_play_carry_anim(g, dh, ch) {
+                    if let Some(c) = state.borrow_mut().carried.as_mut() {
+                        c.anim_started = true;
+                    }
+                }
+            }
+        }
+
+        let Some(veh) = g.vehicle_from_handle(target_veh_h) else {
+            let mut st = state.borrow_mut();
+            clear_carried_part(g, &mut st, Some("Mechanic: Vehicle gone — dropped carried part."));
+            withdraw_all_prompts(g, &mut st);
+            return Ok(Flow::Continue);
+        };
+
+        let anchor = zone_world_anchor(g, &veh, target_zone)
+            .or_else(|| veh.position().ok().map(to_pt3))
+            .unwrap_or(player_pos);
+        let veh_center = veh.position().ok().map(to_pt3).unwrap_or(anchor);
+        let dist_zone = player_pos.dist(anchor);
+        let dist_car = player_pos.dist(veh_center);
+        let fit_reach = if matches!(target_zone, VehiclePartZone::BodyExterior) {
+            radius + 2.2
+        } else {
+            radius + 0.9
+        };
+
+        if menu_open {
+            let mut st = state.borrow_mut();
+            st.carry_prompt_action = None;
+            g.withdraw_prompt(PROMPT_PRIMARY);
+        } else if fit_op.is_some() && dist_zone <= fit_reach {
+            let verb = if is_scrap { "Re-Mount" } else { "Fit" };
+            let prompt_txt = format!("{verb} {label}");
+            let _ = g.offer_prompt(PROMPT_PRIMARY, &prompt_txt);
+            let mut st = state.borrow_mut();
+            st.carry_prompt_action = Some(CarryPromptAction::FitAtBone);
+            if let Some(c) = st.carried.as_mut() {
+                if let Some(old) = c.subtitle.take() {
+                    g.remove_subtitle(old);
+                }
+                c.subtitle = g
+                    .subtitle(
+                        &format!("Ready! Press [E] / D-Pad Right to {verb} {label}"),
+                        550,
+                    )
+                    .ok();
+            }
+        } else if is_scrap && dist_car >= 2.8 {
+            let prompt_txt = format!("Set Down {label}");
+            let _ = g.offer_prompt(PROMPT_PRIMARY, &prompt_txt);
+            let mut st = state.borrow_mut();
+            st.carry_prompt_action = Some(CarryPromptAction::SetDownScrap);
+            if let Some(c) = st.carried.as_mut() {
+                if let Some(old) = c.subtitle.take() {
+                    g.remove_subtitle(old);
+                }
+                c.subtitle = g
+                    .subtitle(
+                        &format!("Press [E] / D-Pad Right to Set Down {label}"),
+                        550,
+                    )
+                    .ok();
+            }
+        } else {
+            let mut st = state.borrow_mut();
+            st.carry_prompt_action = None;
+            g.withdraw_prompt(PROMPT_PRIMARY);
+            if let Some(c) = st.carried.as_mut() {
+                if let Some(old) = c.subtitle.take() {
+                    g.remove_subtitle(old);
+                }
+                let guide = if is_scrap {
+                    format!(
+                        "Carrying {label} — walk away to Set Down, or to {} to Re-Mount",
+                        target_zone.label()
+                    )
+                } else {
+                    format!(
+                        "Carrying {label} — walk to {} ({:.1}m) to fit",
+                        target_zone.label(),
+                        dist_zone
+                    )
+                };
+                c.subtitle = g.subtitle(&guide, 550).ok();
+            }
+        }
         return Ok(Flow::Continue);
     }
 
@@ -1324,7 +1782,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
     let hood_up = if on_duty {
         true
     } else {
-        hood_is_open_or_missing(g, &veh)
+        hood_is_open_or_missing(g, state, &veh)
     };
 
     if on_duty || (hood_auto_mode && hood_up) {
@@ -1346,7 +1804,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
             }
         }
 
-        let diag = natives::snapshot_vehicle(g, &veh);
+        let diag = snapshot_tracked(g, state, &veh);
         let Some(hit) = resolve_vehicle_zone(g, &veh, &diag, radius) else {
             let mut st = state.borrow_mut();
             if st.proximity.is_some() {
@@ -1415,9 +1873,33 @@ impl MechanicMenu {
         find_target_vehicle(g, rad + 4.5)
     }
 
-    /// Runs `op` on `veh` and immediately closes the mod menu whenever a timed job starts so
-    /// PC & gamepad controls unlock immediately while the player works on the vehicle.
+    /// Runs `op` on `veh`:
+    /// - When `carry_props` is ON, player is on foot, and `op` is an install/upgrade/paint/wash
+    ///   part chosen from the menu: puts the verified 3D part prop into the player's hands and
+    ///   closes the menu so they walk up to the matching car bone and press `[E] / D-Pad Right`!
+    /// - Otherwise runs `begin_mechanic_op` directly (closing menu immediately on timed jobs).
     fn run_op(&self, g: &Game<'_>, m: &mut Menu, veh: &Vehicle<'_>, op: MechanicOp) -> bool {
+        let carry_install = self.state.borrow().cfg.carry_props
+            && !op.is_instant()
+            && !matches!(
+                op,
+                MechanicOp::DetachDoor(_)
+                    | MechanicOp::RemoveTyre(_)
+                    | MechanicOp::RemoveWindow(_)
+                    | MechanicOp::ToggleCustomItem { install: false, .. }
+            )
+            && !player_in_vehicle(g);
+
+        if carry_install {
+            if !ensure_vehicle_work_allowed(g, &self.state, veh, op) {
+                return false;
+            }
+            if start_carrying_part(g, &self.state, veh, op, false).is_ok() {
+                m.close();
+                return true;
+            }
+        }
+
         if matches!(begin_mechanic_op(g, &self.state, veh, op), Ok(true)) {
             m.close();
             true
@@ -1427,7 +1909,7 @@ impl MechanicMenu {
     }
 
     fn build_main_page(&self, g: &Game<'_>) -> Page {
-        let (on_duty, hood_auto_mode, garage_only, prompt_radius_m, paid_parts, career, wo_veh) = {
+        let (on_duty, hood_auto_mode, garage_only, prompt_radius_m, paid_parts, career, wo_veh, carried_lbl) = {
             let st = self.state.borrow();
             (
                 st.on_duty,
@@ -1437,6 +1919,7 @@ impl MechanicMenu {
                 st.cfg.paid_parts,
                 st.career,
                 st.work_order.as_ref().map(|w| w.veh),
+                st.carried.as_ref().map(|c| c.label.clone()),
             )
         };
         let player_pos = g
@@ -1452,7 +1935,7 @@ impl MechanicMenu {
         let target = self.target_vehicle(g);
         let target_hood_open = target
             .as_ref()
-            .is_some_and(|v| hood_is_open_or_missing(g, v));
+            .is_some_and(|v| hood_is_open_or_missing(g, &self.state, v));
         let mechanic_active = on_duty || (hood_auto_mode && target_hood_open);
 
         let (duty_label, duty_detail, duty_desc) = if on_duty {
@@ -1502,6 +1985,7 @@ impl MechanicMenu {
             )
         };
 
+        let mut current_zone_txt = String::from("Nearby");
         let (veh_detail, veh_desc) = if !mechanic_active && target.is_none() {
             (
                 String::from("No Car"),
@@ -1510,10 +1994,11 @@ impl MechanicMenu {
         } else if let Some(ref v) = target {
             if mechanic_active {
                 let name = vehicle_display_name(g, &self.state, v);
-                let diag = natives::snapshot_vehicle(g, v);
+                let diag = snapshot_tracked(g, &self.state, v);
                 let zone_txt = resolve_vehicle_zone(g, v, &diag, prompt_radius_m)
                     .map(|z| z.zone.label())
                     .unwrap_or("Nearby");
+                current_zone_txt = String::from(zone_txt);
                 (
                     format!("{}% Cond", diag.overall_condition_pct()),
                     format!(
@@ -1542,7 +2027,7 @@ impl MechanicMenu {
 
         let wo_detail = if let Some(veh_h) = wo_veh {
             if let Some(v) = g.vehicle_from_handle(veh_h) {
-                let p = WorkOrderProgress::evaluate(&natives::snapshot_vehicle(g, &v));
+                let p = WorkOrderProgress::evaluate(&snapshot_tracked(g, &self.state, &v));
                 format!("Active ({}/{})", p.done_items, p.total_items)
             } else {
                 String::from("Active")
@@ -1551,10 +2036,39 @@ impl MechanicMenu {
             format!("{} jobs", career.jobs_completed)
         };
 
-        let rows = vec![
+        let mut rows = Vec::new();
+        let mut actions = Vec::new();
+
+        if let Some(ref lbl) = carried_lbl {
+            rows.push(
+                Row::action(format!("Drop Carried Part ({lbl})"))
+                    .detail("Drop")
+                    .description("Puts down the car part you are currently carrying in your hands."),
+            );
+            actions.push(MainRowAction::DropCarried);
+        }
+
+        rows.push(
             Row::action(duty_label)
                 .detail(duty_detail)
                 .description(duty_desc),
+        );
+        actions.push(MainRowAction::ToggleDuty);
+
+        rows.push(
+            Row::submenu("Choose Part for Current Bone")
+                .detail(if target.is_some() {
+                    current_zone_txt.clone()
+                } else {
+                    String::from("No Car")
+                })
+                .description(
+                    "Pick specific replacement panels, ECU/Turbo stages, tires, native custom parts, or paint right for the bone you're standing at — carry the 3D prop in your hands and walk up to fit it!",
+                ),
+        );
+        actions.push(MainRowAction::BonePicker);
+
+        rows.push(
             Row::submenu("Mechanic Garages (32 Shops) & Teleport")
                 .detail(format_distance_m(near_dist))
                 .description(format!(
@@ -1562,35 +2076,59 @@ impl MechanicMenu {
                     near_gar.name,
                     format_distance_m(near_dist)
                 )),
+        );
+        actions.push(MainRowAction::Garages);
+
+        rows.push(
             Row::submenu("Live Diagnostics & Inspection")
                 .detail(veh_detail)
                 .description(veh_desc),
+        );
+        actions.push(MainRowAction::Diagnostics);
+
+        rows.push(
             Row::submenu("Engine Bay & Powertrain")
                 .detail(if target.is_some() {
                     "Hood / Engine / ECU"
                 } else if on_duty {
                     "No Car"
                 } else {
-                    "Off Duty"
+                    "Pop Hood"
                 })
                 .description(
-                    "Pop/detach/install hood, rebuild smoking engines & fuel tanks, toggle ignition, and flash ECU/Turbo tunes.",
+                    "Pop/detach/install hood, rebuild smoking engines & fuel tanks, toggle ignition, and choose specific ECU/Turbo tunes.",
                 ),
+        );
+        actions.push(MainRowAction::Engine);
+
+        rows.push(
             Row::submenu("Body Panels & Glass")
                 .detail("Doors / Hood / Trunk")
                 .description(
-                    "Physically detach individual doors, hood, or trunk and bolt on brand-new replacement panels or windows without wiping other damage.",
+                    "Physically detach individual doors, hood, or trunk into your hands and carry/bolt on brand-new replacement panels or windows.",
                 ),
+        );
+        actions.push(MainRowAction::Panels);
+
+        rows.push(
             Row::submenu("Wheels & Tires")
                 .detail("FL / FR / RL / RR")
                 .description(
-                    "Unbolt tires down to the bare rim, mount fresh tires one-by-one, or upgrade to Bulletproof Kevlar tires.",
+                    "Unbolt tires into your hands, carry & mount fresh tires one-by-one, or fit Bulletproof Kevlar tires.",
                 ),
+        );
+        actions.push(MainRowAction::Wheels);
+
+        rows.push(
             Row::submenu("Performance, Custom Parts & Paint")
                 .detail("Mods / Paint / Wash")
                 .description(
-                    "Install/remove live native GTA VI vehicle custom parts right outside the car, apply shop respray presets, wash & detail, or run a Full Overhaul.",
+                    "Choose live native GTA VI vehicle custom parts by slot, pick shop respray colors, wash & detail, or run a Full Overhaul.",
                 ),
+        );
+        actions.push(MainRowAction::Custom);
+
+        rows.push(
             Row::submenu("Customer Work Orders & Career")
                 .detail(wo_detail)
                 .description(format!(
@@ -1600,6 +2138,10 @@ impl MechanicMenu {
                     career.parts_removed,
                     career.total_earned
                 )),
+        );
+        actions.push(MainRowAction::WorkOrders);
+
+        rows.push(
             Row::submenu("Workshop Settings")
                 .detail(if garage_only {
                     if paid_parts {
@@ -1608,20 +2150,252 @@ impl MechanicMenu {
                         "Garage Only"
                     }
                 } else {
-                    "Work Anywhere"
+                    "Hood-Up Mode"
                 })
                 .description(
-                    "Toggle Garage Only Mode vs Roadside Work Anywhere, garage map blip, walk-around prompts, work duration, and part pricing.",
+                    "Toggle Carry Props in Hands, Hood-Up Auto-Mode, Garage Only Mode, garage map blip, walk-around prompts, work duration, and part pricing.",
                 ),
-            Row::action("Emergency Reset: Off Duty & Clear Tasks")
+        );
+        actions.push(MainRowAction::Settings);
+
+        rows.push(
+            Row::action("Emergency Reset: Off Duty, Drop Prop & Clear Tasks")
                 .detail("Unstuck")
                 .description(
-                    "Clocks Off Duty, cancels any active job, clears prompts, releases on-foot tasks, and closes this menu.",
+                    "Clocks Off Duty, drops any carried prop, cancels any active job, clears prompts, releases on-foot tasks, and closes this menu.",
                 ),
-        ];
+        );
+        actions.push(MainRowAction::EmergencyReset);
+
+        self.state.borrow_mut().main_actions = actions;
         Page::new(
             PAGE_MAIN,
             format!("Interactive Mechanic v{MOD_VERSION}"),
+            rows,
+        )
+    }
+
+    fn build_bone_picker_page(&self, g: &Game<'_>) -> Page {
+        let Some(veh) = self.target_vehicle(g) else {
+            self.state.borrow_mut().bone_picker_actions.clear();
+            return Page::new(
+                PAGE_BONE_PICKER,
+                "Choose Part for Bone",
+                vec![Row::action("No vehicle nearby")
+                    .description("Walk near a parked vehicle first.")],
+            );
+        };
+        let rad = self.state.borrow().cfg.prompt_radius_m;
+        let d = snapshot_tracked(g, &self.state, &veh);
+        let zone = resolve_vehicle_zone(g, &veh, &d, rad + 1.2)
+            .map(|z| z.zone)
+            .unwrap_or(VehiclePartZone::EngineBay);
+        let custom_count = veh.custom_items().map(|v| v.len()).unwrap_or(0);
+        let cur_tune = TuneStage::closest_index(d.power_pct);
+
+        let mut rows = Vec::new();
+        let mut actions = Vec::new();
+
+        match zone {
+            VehiclePartZone::EngineBay => {
+                let hood = DoorSlot::Hood;
+                if d.door_broken[hood.index()] {
+                    rows.push(
+                        Row::action("Pick Up & Fit Brand-New Hood")
+                            .detail("MISSING")
+                            .description("Carry a new hood panel in your hands and bolt it onto the engine bay."),
+                    );
+                    actions.push(BonePickerAction::Op(MechanicOp::InstallDoor(hood)));
+                } else {
+                    rows.push(
+                        Row::action(if d.door_open[hood.index()] {
+                            "Close Hood (Finish Mechanic Work)"
+                        } else {
+                            "Pop / Open Hood"
+                        })
+                        .detail(if d.door_open[hood.index()] { "Open" } else { "Closed" }),
+                    );
+                    actions.push(BonePickerAction::Op(if d.door_open[hood.index()] {
+                        MechanicOp::CloseDoor(hood)
+                    } else {
+                        MechanicOp::OpenDoor(hood)
+                    }));
+                    rows.push(
+                        Row::action("Detach / Remove Hood (Into Hands)")
+                            .detail("Unbolt")
+                            .description("Unbolts the hood from the car and places it into your hands."),
+                    );
+                    actions.push(BonePickerAction::Op(MechanicOp::DetachDoor(hood)));
+                }
+
+                rows.push(
+                    Row::action("Rebuild Engine & Oil Service")
+                        .detail(format!("{}%", d.engine_pct()))
+                        .description("Carry fresh engine block parts to the engine bay to restore engine & fuel health to 100%."),
+                );
+                actions.push(BonePickerAction::Op(MechanicOp::ServiceEngine));
+
+                rows.push(
+                    Row::action("Patch Fuel Tank & Lines")
+                        .detail(format!("{}%", d.petrol_pct())),
+                );
+                actions.push(BonePickerAction::Op(MechanicOp::ServicePetrolTank));
+
+                for (i, stage) in TUNE_STAGES.iter().enumerate() {
+                    rows.push(
+                        Row::action(format!("Install ECU Tune: {} ({})", stage.name, stage.detail))
+                            .detail(if i == cur_tune { "ACTIVE" } else { "Fit" })
+                            .marked(i == cur_tune)
+                            .description("Choose this exact ECU / Turbo performance tune stage to carry & flash at the engine bay."),
+                    );
+                    actions.push(BonePickerAction::Op(MechanicOp::ApplyTuneStage(i as u8)));
+                }
+
+                rows.push(
+                    Row::submenu("Choose Native Custom Parts (Hood / Bumpers / Grille / All Slots)")
+                        .detail(format!("{custom_count} parts"))
+                        .description("Browse & pick specific GTA VI customisation items for this vehicle and walk up to fit them!"),
+                );
+                actions.push(BonePickerAction::OpenCustomSlots);
+            }
+            VehiclePartZone::Door(slot) => {
+                if d.door_broken[slot.index()] {
+                    rows.push(
+                        Row::action(format!("Pick Up & Fit Brand-New {}", slot.name()))
+                            .detail("MISSING")
+                            .description("Carry a replacement panel in your hands and bolt it right onto this doorway."),
+                    );
+                    actions.push(BonePickerAction::Op(MechanicOp::InstallDoor(slot)));
+                } else {
+                    rows.push(
+                        Row::action(format!("Detach / Remove {} (Into Hands)", slot.name()))
+                            .detail("Unbolt")
+                            .description("Unbolts this panel and places it in your hands."),
+                    );
+                    actions.push(BonePickerAction::Op(MechanicOp::DetachDoor(slot)));
+                    rows.push(
+                        Row::action(if d.door_open[slot.index()] {
+                            format!("Close {}", slot.name())
+                        } else {
+                            format!("Open {}", slot.name())
+                        })
+                        .detail(if d.door_open[slot.index()] { "Open" } else { "Closed" }),
+                    );
+                    actions.push(BonePickerAction::Op(if d.door_open[slot.index()] {
+                        MechanicOp::CloseDoor(slot)
+                    } else {
+                        MechanicOp::OpenDoor(slot)
+                    }));
+                }
+
+                if let Some(win) = match slot {
+                    DoorSlot::FrontLeft => Some(WindowSlot::FrontLeft),
+                    DoorSlot::FrontRight => Some(WindowSlot::FrontRight),
+                    DoorSlot::RearLeft => Some(WindowSlot::RearLeft),
+                    DoorSlot::RearRight => Some(WindowSlot::RearRight),
+                    _ => None,
+                } {
+                    let intact = d.window_intact[win.index()];
+                    rows.push(
+                        Row::action(if intact {
+                            format!("Remove {}", win.name())
+                        } else {
+                            format!("Pick Up & Fit New {}", win.name())
+                        })
+                        .detail(if intact { "Intact" } else { "BROKEN" }),
+                    );
+                    actions.push(BonePickerAction::Op(if intact {
+                        MechanicOp::RemoveWindow(win)
+                    } else {
+                        MechanicOp::InstallWindow(win)
+                    }));
+                }
+
+                rows.push(
+                    Row::submenu("Choose Native Custom Parts (Spoiler / Skirts / Roof / Bumpers)")
+                        .detail(format!("{custom_count} parts")),
+                );
+                actions.push(BonePickerAction::OpenCustomSlots);
+                rows.push(Row::submenu("All Body Panels & Glass").detail("Panels"));
+                actions.push(BonePickerAction::OpenPanels);
+            }
+            VehiclePartZone::Wheel(slot) => {
+                let i = slot.index();
+                if d.tyre_burst[i] {
+                    rows.push(
+                        Row::action(format!("Pick Up & Mount Fresh {}", slot.name()))
+                            .detail(if d.tyre_on_rim[i] { "ON RIM" } else { "FLAT" })
+                            .description("Carry a brand-new tire in your hands and bolt it onto this wheel hub."),
+                    );
+                    actions.push(BonePickerAction::Op(MechanicOp::MountTyre(slot)));
+                } else {
+                    rows.push(
+                        Row::action(format!("Unbolt / Remove {} (Into Hands)", slot.name()))
+                            .detail("Intact")
+                            .description("Unbolts the tire down to the bare rim and puts it in your hands."),
+                    );
+                    actions.push(BonePickerAction::Op(MechanicOp::RemoveTyre(slot)));
+                }
+
+                rows.push(
+                    Row::action("Pick Up & Mount All 4 Fresh Tires")
+                        .detail(format!("{} flat", d.burst_tyre_count())),
+                );
+                actions.push(BonePickerAction::Op(MechanicOp::MountAllTyres));
+
+                rows.push(
+                    Row::action(if d.bulletproof_tyres {
+                        "Swap Back to Standard Street Tires"
+                    } else {
+                        "Pick Up & Fit Bulletproof Kevlar Tires"
+                    })
+                    .detail(if d.bulletproof_tyres { "FITTED" } else { "Upgrade" }),
+                );
+                actions.push(BonePickerAction::Op(MechanicOp::SetBulletproofTyres(
+                    !d.bulletproof_tyres,
+                )));
+
+                rows.push(
+                    Row::submenu("Choose Native Custom Wheel / Part Items")
+                        .detail(format!("{custom_count} parts")),
+                );
+                actions.push(BonePickerAction::OpenCustomSlots);
+                rows.push(Row::submenu("All 4 Wheels & Tires").detail("Wheels"));
+                actions.push(BonePickerAction::OpenWheels);
+            }
+            VehiclePartZone::Exhaust | VehiclePartZone::BodyExterior => {
+                rows.push(
+                    Row::submenu("Choose Native Custom Parts (Exhaust / Spoiler / Bumper / Slots)")
+                        .detail(format!("{custom_count} parts")),
+                );
+                actions.push(BonePickerAction::OpenCustomSlots);
+                rows.push(
+                    Row::submenu("Choose Shop Respray Paint Color")
+                        .detail(format!("{} colors", RESPRAY_PRESETS.len())),
+                );
+                actions.push(BonePickerAction::OpenRespray);
+                rows.push(
+                    Row::action("Carry Detail Kit & Wash Exterior")
+                        .detail(format!("{}% Dirt", d.dirt_pct())),
+                );
+                actions.push(BonePickerAction::Op(MechanicOp::WashVehicle));
+                rows.push(
+                    Row::action("Carry Body Kit & Repair Bodywork")
+                        .detail(format!("{}%", d.body_pct())),
+                );
+                actions.push(BonePickerAction::Op(MechanicOp::RepairBody));
+            }
+        }
+
+        if rows.is_empty() {
+            rows.push(Row::action("No parts available for this zone"));
+            actions.push(BonePickerAction::None);
+        }
+
+        self.state.borrow_mut().bone_picker_actions = actions;
+        Page::new(
+            PAGE_BONE_PICKER,
+            format!("Bone Picker: {}", zone.label()),
             rows,
         )
     }
@@ -1670,7 +2444,7 @@ impl MechanicMenu {
             );
         };
         let name = vehicle_display_name(g, &self.state, &veh);
-        let d = natives::snapshot_vehicle(g, &veh);
+        let d = snapshot_tracked(g, &self.state, &veh);
         let rows = vec![
             Row::action("Target Vehicle")
                 .detail(format!("{}% Overall", d.overall_condition_pct()))
@@ -1726,7 +2500,7 @@ impl MechanicMenu {
                 vec![Row::action("No vehicle nearby")],
             );
         };
-        let d = natives::snapshot_vehicle(g, &veh);
+        let d = snapshot_tracked(g, &self.state, &veh);
         let hood = DoorSlot::Hood;
         let hood_status = if d.door_broken[hood.index()] {
             "MISSING"
@@ -1791,7 +2565,7 @@ impl MechanicMenu {
                 vec![Row::action("No vehicle nearby")],
             );
         };
-        let d = natives::snapshot_vehicle(g, &veh);
+        let d = snapshot_tracked(g, &self.state, &veh);
         let mut rows = Vec::new();
         let mut actions = Vec::new();
 
@@ -1870,7 +2644,7 @@ impl MechanicMenu {
                 vec![Row::action("No vehicle nearby")],
             );
         };
-        let d = natives::snapshot_vehicle(g, &veh);
+        let d = snapshot_tracked(g, &self.state, &veh);
         let mut rows = Vec::new();
 
         for slot in WheelSlot::ALL {
@@ -1912,7 +2686,7 @@ impl MechanicMenu {
                 vec![Row::action("No vehicle nearby")],
             );
         };
-        let d = natives::snapshot_vehicle(g, &veh);
+        let d = snapshot_tracked(g, &self.state, &veh);
         let custom_count = veh.custom_items().map(|v| v.len()).unwrap_or(0);
         let tune = TuneStage::from_index(TuneStage::closest_index(d.power_pct));
 
@@ -2047,7 +2821,7 @@ impl MechanicMenu {
 
         if let Some((veh_h, tier, label, payout)) = active_wo {
             if let Some(v) = g.vehicle_from_handle(veh_h) {
-                let diag = natives::snapshot_vehicle(g, &v);
+                let diag = snapshot_tracked(g, &self.state, &v);
                 let prog = WorkOrderProgress::evaluate(&diag);
                 rows.push(
                     Row::action(format!("Active: {label} ({})", tier.name()))
@@ -2135,6 +2909,9 @@ impl MechanicMenu {
     fn build_settings_page(&self) -> Page {
         let cfg = self.state.borrow().cfg;
         let rows = vec![
+            Row::toggle("Carry Part Props in Hands", cfg.carry_props).description(
+                "ON (Default): Choosing a part puts the real 3D GTA VI prop in your hands so you walk up to the car bone to fit it (and detached parts go into your hands). OFF: Installs directly.",
+            ),
             Row::toggle("Hood-Up Auto-Mechanic Mode", cfg.hood_auto_mode).description(
                 "ON (Default): Lifting any parked car's hood ([E]/D-Pad Right at front hood or via Trainer) automatically activates Mechanic Mode!",
             ),
@@ -2164,7 +2941,7 @@ impl MechanicMenu {
                 "Automatically pops the hood when servicing engine, fuel tank, or ECU tune.",
             ),
             Row::toggle("Drop Removed Panels on Ground", cfg.drop_removed_panels).description(
-                "ON = Detached doors/hood/trunk drop physically on the ground. OFF = Cleanly unbolted into workshop.",
+                "ON = Detached doors/hood/trunk drop physically on the ground. OFF = Put into hands / workshop.",
             ),
             Row::toggle("Crouch During Wheel Work", cfg.play_animations).description(
                 "Optional short bounded crouch while changing tires (OFF by default so movement & camera stay 100% free).",
@@ -2179,6 +2956,7 @@ impl MechanicMenu {
         };
         let fresh = match page_id {
             PAGE_MAIN => self.build_main_page(g),
+            PAGE_BONE_PICKER => self.build_bone_picker_page(g),
             PAGE_GARAGES => self.build_garages_page(g),
             PAGE_DIAGNOSTICS => self.build_diagnostics_page(g),
             PAGE_ENGINE => self.build_engine_page(g),
@@ -2220,18 +2998,26 @@ impl MenuHandler for MechanicMenu {
                     }
                     (PAGE_SETTINGS, 0) => {
                         let mut st = self.state.borrow_mut();
+                        st.cfg.carry_props = on;
+                        if !on {
+                            clear_carried_part(g, &mut st, None);
+                        }
+                        st.save_settings(g);
+                    }
+                    (PAGE_SETTINGS, 1) => {
+                        let mut st = self.state.borrow_mut();
                         st.cfg.hood_auto_mode = on;
                         if !on && !st.on_duty {
                             withdraw_all_prompts(g, &mut st);
                         }
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 1) => {
+                    (PAGE_SETTINGS, 2) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.garage_only = on;
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 2) => {
+                    (PAGE_SETTINGS, 3) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.show_garage_blips = on;
                         if !on {
@@ -2241,7 +3027,7 @@ impl MenuHandler for MechanicMenu {
                         }
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 3) => {
+                    (PAGE_SETTINGS, 4) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.enabled = on;
                         if !on {
@@ -2249,22 +3035,22 @@ impl MenuHandler for MechanicMenu {
                         }
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 6) => {
+                    (PAGE_SETTINGS, 7) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.paid_parts = on;
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 7) => {
+                    (PAGE_SETTINGS, 8) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.auto_open_hood = on;
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 8) => {
+                    (PAGE_SETTINGS, 9) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.drop_removed_panels = on;
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 9) => {
+                    (PAGE_SETTINGS, 10) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.play_animations = on;
                         st.save_settings(g);
@@ -2277,38 +3063,83 @@ impl MenuHandler for MechanicMenu {
             }
             Event::Selected { page, row } => {
                 match (page, row) {
-                    // Main duty toggle, garages, submenus & emergency reset
-                    (PAGE_MAIN, 0) => {
-                        if toggle_mechanic_duty(g, &self.state) {
-                            m.close();
-                            closed = true;
+                    // Main page dynamic dispatch
+                    (PAGE_MAIN, r) => {
+                        let act = self.state.borrow().main_actions.get(r).copied();
+                        match act {
+                            Some(MainRowAction::DropCarried) => {
+                                let mut st = self.state.borrow_mut();
+                                clear_carried_part(g, &mut st, Some("Dropped carried part."));
+                                withdraw_all_prompts(g, &mut st);
+                                drop(st);
+                                m.close();
+                                closed = true;
+                            }
+                            Some(MainRowAction::ToggleDuty) => {
+                                if toggle_mechanic_duty(g, &self.state) {
+                                    m.close();
+                                    closed = true;
+                                }
+                            }
+                            Some(MainRowAction::BonePicker) => {
+                                m.push(self.build_bone_picker_page(g))
+                            }
+                            Some(MainRowAction::Garages) => m.push(self.build_garages_page(g)),
+                            Some(MainRowAction::Diagnostics) => {
+                                m.push(self.build_diagnostics_page(g))
+                            }
+                            Some(MainRowAction::Engine) => m.push(self.build_engine_page(g)),
+                            Some(MainRowAction::Panels) => m.push(self.build_panels_page(g)),
+                            Some(MainRowAction::Wheels) => m.push(self.build_wheels_page(g)),
+                            Some(MainRowAction::Custom) => m.push(self.build_custom_page(g)),
+                            Some(MainRowAction::WorkOrders) => {
+                                m.push(self.build_work_orders_page(g))
+                            }
+                            Some(MainRowAction::Settings) => m.push(self.build_settings_page()),
+                            Some(MainRowAction::EmergencyReset) => {
+                                let in_car = player_in_vehicle(g);
+                                {
+                                    let mut st = self.state.borrow_mut();
+                                    st.on_duty = false;
+                                    st.seen_vehicle = None;
+                                    clear_carried_part(g, &mut st, None);
+                                    cancel_active_job(g, &mut st, None, in_car);
+                                    withdraw_all_prompts(g, &mut st);
+                                }
+                                if !in_car {
+                                    natives::clear_mechanic_tasks(g);
+                                }
+                                m.close();
+                                closed = true;
+                                let _ = g.notify(
+                                    "Interactive Mechanic: Clocked Off Duty, dropped props & cleared tasks.",
+                                );
+                            }
+                            None => {}
                         }
                     }
-                    (PAGE_MAIN, 1) => m.push(self.build_garages_page(g)),
-                    (PAGE_MAIN, 2) => m.push(self.build_diagnostics_page(g)),
-                    (PAGE_MAIN, 3) => m.push(self.build_engine_page(g)),
-                    (PAGE_MAIN, 4) => m.push(self.build_panels_page(g)),
-                    (PAGE_MAIN, 5) => m.push(self.build_wheels_page(g)),
-                    (PAGE_MAIN, 6) => m.push(self.build_custom_page(g)),
-                    (PAGE_MAIN, 7) => m.push(self.build_work_orders_page(g)),
-                    (PAGE_MAIN, 8) => m.push(self.build_settings_page()),
-                    (PAGE_MAIN, 9) => {
-                        let in_car = player_in_vehicle(g);
-                        {
-                            let mut st = self.state.borrow_mut();
-                            st.on_duty = false;
-                            st.seen_vehicle = None;
-                            cancel_active_job(g, &mut st, None, in_car);
-                            withdraw_all_prompts(g, &mut st);
+
+                    // Context-aware Bone Part Picker
+                    (PAGE_BONE_PICKER, r) => {
+                        let act = self.state.borrow().bone_picker_actions.get(r).copied();
+                        match act {
+                            Some(BonePickerAction::Op(op)) => {
+                                if let Some(v) = self.target_vehicle(g) {
+                                    closed |= self.run_op(g, m, &v, op);
+                                }
+                            }
+                            Some(BonePickerAction::OpenCustomSlots) => {
+                                m.push(self.build_custom_slots_page(g))
+                            }
+                            Some(BonePickerAction::OpenRespray) => m.push(self.build_respray_page()),
+                            Some(BonePickerAction::OpenPanels) => {
+                                m.push(self.build_panels_page(g))
+                            }
+                            Some(BonePickerAction::OpenWheels) => {
+                                m.push(self.build_wheels_page(g))
+                            }
+                            _ => {}
                         }
-                        if !in_car {
-                            natives::clear_mechanic_tasks(g);
-                        }
-                        m.close();
-                        closed = true;
-                        let _ = g.notify(
-                            "Interactive Mechanic: Clocked Off Duty & cleared tasks cleanly.",
-                        );
                     }
 
                     // Garages & Teleport
@@ -2369,7 +3200,7 @@ impl MenuHandler for MechanicMenu {
                     // Engine Bay actions
                     (PAGE_ENGINE, 0) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let d = natives::snapshot_vehicle(g, &v);
+                            let d = snapshot_tracked(g, &self.state, &v);
                             let op = if d.door_broken[DoorSlot::Hood.index()] {
                                 MechanicOp::InstallDoor(DoorSlot::Hood)
                             } else if d.door_open[DoorSlot::Hood.index()] {
@@ -2382,7 +3213,7 @@ impl MenuHandler for MechanicMenu {
                     }
                     (PAGE_ENGINE, 1) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let d = natives::snapshot_vehicle(g, &v);
+                            let d = snapshot_tracked(g, &self.state, &v);
                             if !d.door_broken[DoorSlot::Hood.index()] {
                                 closed |= self.run_op(
                                     g,
@@ -2431,7 +3262,7 @@ impl MenuHandler for MechanicMenu {
                         if let (Some(action), Some(v)) = (act, self.target_vehicle(g)) {
                             match action {
                                 PanelRowAction::Door(slot) => {
-                                    let d = natives::snapshot_vehicle(g, &v);
+                                    let d = snapshot_tracked(g, &self.state, &v);
                                     let op = if d.door_broken[slot.index()] {
                                         MechanicOp::InstallDoor(slot)
                                     } else {
@@ -2456,7 +3287,7 @@ impl MenuHandler for MechanicMenu {
                                     }
                                 }
                                 PanelRowAction::Window(win) => {
-                                    let d = natives::snapshot_vehicle(g, &v);
+                                    let d = snapshot_tracked(g, &self.state, &v);
                                     let op = if d.window_intact[win.index()] {
                                         MechanicOp::RemoveWindow(win)
                                     } else {
@@ -2487,7 +3318,7 @@ impl MenuHandler for MechanicMenu {
                         if let (Some(slot), Some(v)) =
                             (WheelSlot::from_index(r), self.target_vehicle(g))
                         {
-                            let d = natives::snapshot_vehicle(g, &v);
+                            let d = snapshot_tracked(g, &self.state, &v);
                             let op = if d.tyre_burst[r] {
                                 MechanicOp::MountTyre(slot)
                             } else {
@@ -2589,14 +3420,14 @@ impl MenuHandler for MechanicMenu {
                         }
                     }
 
-                    // Settings cycle rows (rows 4 & 5 after the 4 top toggles)
-                    (PAGE_SETTINGS, 4) => {
+                    // Settings cycle rows (rows 5 & 6 after the 5 top toggles)
+                    (PAGE_SETTINGS, 5) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.work_duration_ms = next_duration_step(st.cfg.work_duration_ms);
                         st.cfg = st.cfg.clamped();
                         st.save_settings(g);
                     }
-                    (PAGE_SETTINGS, 5) => {
+                    (PAGE_SETTINGS, 6) => {
                         let mut st = self.state.borrow_mut();
                         st.cfg.prompt_radius_m = next_radius_step(st.cfg.prompt_radius_m);
                         st.cfg = st.cfg.clamped();
@@ -2628,6 +3459,7 @@ fn load_initial_config(m: &mut Mod) -> MechanicConfig {
         .and_then(|s| s.trim().parse::<f32>().ok())
         .unwrap_or(PROMPT_RADIUS_DEFAULT_M);
     MechanicConfig {
+        carry_props: m.setting_bool(KEY_CARRY_PROPS).unwrap_or(true),
         hood_auto_mode: m.setting_bool(KEY_HOOD_AUTO_MODE).unwrap_or(true),
         garage_only: m.setting_bool(KEY_GARAGE_ONLY).unwrap_or(false),
         show_garage_blips: m.setting_bool(KEY_SHOW_GARAGE_BLIPS).unwrap_or(true),
@@ -2644,7 +3476,7 @@ fn load_initial_config(m: &mut Mod) -> MechanicConfig {
 
 fn register(m: &mut Mod) {
     m.author("VIper").description(
-        "Interactive FiveM-style GTA VI mechanic with Hood-Up Auto-Mechanic Mode & 32 Leonida garages: pop any hood to detach/install doors, hood, trunk, tires, windows, rebuild engines, swap custom parts & tunes, and complete paid Customer Work Orders",
+        "Interactive FiveM-style GTA VI mechanic with physical carried car-part props, Bone Part Picker, Hood-Up Auto-Mode & 32 Leonida garages",
     );
 
     let cfg = load_initial_config(m);
@@ -2659,8 +3491,9 @@ fn register(m: &mut Mod) {
             let id = g.every(HEARTBEAT_MS, move |g2| mechanic_heartbeat(g2, &st_tick));
             st_start.borrow_mut().heartbeat = Some(id);
             viper::log!(
-                "interactive-mechanic v{} ready (hood_auto_mode={} garage_only={} garages={} duration={}ms radius={:.1}m paid={})",
+                "interactive-mechanic v{} ready (carry_props={} hood_auto_mode={} garage_only={} garages={} duration={}ms radius={:.1}m paid={})",
                 MOD_VERSION,
+                st_start.borrow().cfg.carry_props,
                 st_start.borrow().cfg.hood_auto_mode,
                 st_start.borrow().cfg.garage_only,
                 MECHANIC_GARAGES.len(),
@@ -2672,7 +3505,7 @@ fn register(m: &mut Mod) {
         });
     }
 
-    // Clean hot-reload unload: stop tasks (only if on foot!), remove blips, withdraw prompts, cancel timer.
+    // Clean hot-reload unload: drop & delete any carried prop, stop tasks (only if on foot!), remove blips.
     {
         let st_unload = state.clone();
         m.on_unload(move |g| {
@@ -2684,6 +3517,7 @@ fn register(m: &mut Mod) {
                 if let Some(id) = st.heartbeat.take() {
                     g.cancel(id);
                 }
+                clear_carried_part(g, &mut st, None);
                 cancel_active_job(g, &mut st, None, in_car);
                 withdraw_all_prompts(g, &mut st);
                 remove_garage_blip(g, &mut st);
@@ -2706,7 +3540,7 @@ fn register(m: &mut Mod) {
         state: state.clone(),
     });
 
-    // Single non-conflicting walk-around context prompt: `[E]` / `D-Pad Right`.
+    // Single non-conflicting walk-around / carry-to-fit context prompt: `[E]` / `D-Pad Right`.
     // Hard-guarded at execution time so it NEVER fires in a vehicle, while a menu is open,
     // or on moving/unsettled cars.
     {
@@ -2721,9 +3555,44 @@ fn register(m: &mut Mod) {
                     return Ok(());
                 };
                 if me.vehicle().ok().flatten().is_some() {
-                    withdraw_all_prompts(g, &mut st_p.borrow_mut());
+                    let mut st = st_p.borrow_mut();
+                    clear_carried_part(g, &mut st, None);
+                    withdraw_all_prompts(g, &mut st);
                     return Ok(());
                 }
+
+                // If currently carrying a physical car part, fit it at the bone or set it down!
+                let carry_act = {
+                    let st = st_p.borrow();
+                    st.carry_prompt_action.zip(
+                        st.carried
+                            .as_ref()
+                            .map(|c| (c.target_veh, c.fit_op, c.label.clone())),
+                    )
+                };
+                if let Some((act, (veh_h, fit_op, lbl))) = carry_act {
+                    match act {
+                        CarryPromptAction::SetDownScrap => {
+                            let mut st = st_p.borrow_mut();
+                            clear_carried_part(g, &mut st, Some(&format!("Set down {lbl}.")));
+                            withdraw_all_prompts(g, &mut st);
+                        }
+                        CarryPromptAction::FitAtBone => {
+                            {
+                                let mut st = st_p.borrow_mut();
+                                clear_carried_part(g, &mut st, None);
+                                withdraw_all_prompts(g, &mut st);
+                            }
+                            if let (Some(op), Some(veh)) = (fit_op, g.vehicle_from_handle(veh_h)) {
+                                if veh.speed().unwrap_or(99.0) < MAX_WORK_VEHICLE_SPEED_MPS {
+                                    let _ = begin_mechanic_op(g, &st_p, &veh, op)?;
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+
                 let picked = st_p
                     .borrow()
                     .proximity
@@ -2742,6 +3611,17 @@ fn register(m: &mut Mod) {
     }
 
     // Optional unbound hotkeys for players who want direct bindings.
+    {
+        let st_drop = state.clone();
+        m.action("drop_carried_part", Key::None, move |g| {
+            let mut st = st_drop.borrow_mut();
+            if st.carried.is_some() {
+                clear_carried_part(g, &mut st, Some("Dropped carried part."));
+                withdraw_all_prompts(g, &mut st);
+            }
+            Ok(())
+        });
+    }
     {
         let st_d = state.clone();
         m.action("toggle_mechanic_duty", Key::None, move |g| {
@@ -2777,7 +3657,7 @@ fn register(m: &mut Mod) {
                 return g.notify("Interactive Mechanic: No vehicle nearby to inspect.");
             };
             let name = vehicle_display_name(g, &st_i, &v);
-            let d = natives::snapshot_vehicle(g, &v);
+            let d = snapshot_tracked(g, &st_i, &v);
             g.notify(&format!(
                 "{name}: {}% Overall | Eng {}% | Body {}% | Missing Panels: {} | Flat Tires: {} | Dirt: {}%",
                 d.overall_condition_pct(),
@@ -2798,13 +3678,14 @@ fn register(m: &mut Mod) {
                 let mut st = st_u.borrow_mut();
                 st.on_duty = false;
                 st.seen_vehicle = None;
+                clear_carried_part(g, &mut st, None);
                 cancel_active_job(g, &mut st, None, in_car);
                 withdraw_all_prompts(g, &mut st);
             }
             if !in_car {
                 natives::clear_mechanic_tasks(g);
             }
-            g.notify("Interactive Mechanic: Clocked Off Duty & cleared tasks cleanly.")
+            g.notify("Interactive Mechanic: Clocked Off Duty, dropped props & cleared tasks cleanly.")
         });
     }
 
@@ -2883,7 +3764,7 @@ fn register(m: &mut Mod) {
                     return Ok(Args(vec![Value::Str(String::from("No vehicle nearby"))]));
                 };
                 let name = vehicle_display_name(g, &st_cmd, &v);
-                let d = natives::snapshot_vehicle(g, &v);
+                let d = snapshot_tracked(g, &st_cmd, &v);
                 let msg = format!(
                     "{name}: overall={}% eng={}% body={}% petrol={}% dirt={}% broken_doors={} flat_tyres={} broken_windows={}",
                     d.overall_condition_pct(),
@@ -2925,14 +3806,33 @@ fn register(m: &mut Mod) {
     {
         let st_cmd = state.clone();
         m.command(
+            "mechanic_drop",
+            "Drop any car part prop currently carried in your hands",
+            move |g, _args| {
+                let mut st = st_cmd.borrow_mut();
+                if st.carried.is_some() {
+                    clear_carried_part(g, &mut st, Some("Dropped carried part."));
+                    withdraw_all_prompts(g, &mut st);
+                    Ok(Args(vec![Value::Str(String::from("dropped"))]))
+                } else {
+                    Ok(Args(vec![Value::Str(String::from("not_carrying"))]))
+                }
+            },
+        );
+    }
+
+    {
+        let st_cmd = state.clone();
+        m.command(
             "mechanic_unstuck",
-            "Clock Off Duty, cancel active mechanic job, withdraw prompts, and clear on-foot tasks",
+            "Clock Off Duty, drop carried prop, cancel active mechanic job, withdraw prompts, and clear on-foot tasks",
             move |g, _args| {
                 let in_car = player_in_vehicle(g);
                 {
                     let mut st = st_cmd.borrow_mut();
                     st.on_duty = false;
                     st.seen_vehicle = None;
+                    clear_carried_part(g, &mut st, None);
                     cancel_active_job(g, &mut st, None, in_car);
                     withdraw_all_prompts(g, &mut st);
                 }
@@ -2940,7 +3840,7 @@ fn register(m: &mut Mod) {
                     natives::clear_mechanic_tasks(g);
                 }
                 let msg = String::from(
-                    "Interactive Mechanic: clocked Off Duty, cleared prompts & tasks",
+                    "Interactive Mechanic: clocked Off Duty, dropped props, cleared prompts & tasks",
                 );
                 let _ = g.notify(&msg);
                 Ok(Args(vec![Value::Str(msg)]))
@@ -2956,6 +3856,7 @@ mod tests {
     #[test]
     fn default_config_matches_ui_defaults() {
         let c = MechanicConfig::default();
+        assert!(c.carry_props);
         assert!(c.hood_auto_mode);
         assert!(!c.garage_only);
         assert!(c.show_garage_blips);
@@ -2969,11 +3870,14 @@ mod tests {
     }
 
     #[test]
-    fn mod_starts_off_duty_with_hood_auto_mode_ready() {
+    fn mod_starts_off_duty_with_hood_auto_mode_and_carry_props_ready() {
         let st = ModState::new(MechanicConfig::default());
         assert!(!st.on_duty);
+        assert!(st.cfg.carry_props);
         assert!(st.cfg.hood_auto_mode);
         assert!(!st.cfg.garage_only);
+        assert!(st.carried.is_none());
+        assert!(st.detached_by_veh.is_empty());
     }
 
     #[test]

@@ -5,12 +5,12 @@
 //! and `game_scarlett_master.exe` native handler disassembly + VIper SDK (`crates/viper`).
 
 use viper::commands::Args;
-use viper::{Door, Game, ScriptHandle, Vehicle, Wheel};
+use viper::{Door, Game, ScriptHandle, Vec3, Vehicle, Wheel};
 use viper_rt::hash::joaat;
 
 use crate::core_logic::{
-    DoorSlot, Pt3, SurgicalRestorePlan, VehicleBonePositions, VehicleDiagnostics, WheelSlot,
-    WindowSlot, WorkAnimKind,
+    DetachedParts, DoorSlot, Pt3, SurgicalRestorePlan, VehicleBonePositions, VehicleDiagnostics,
+    WheelSlot, WindowSlot, WorkAnimKind,
 };
 
 // =================================================================================================
@@ -77,10 +77,104 @@ const NATIVE_CLEAR_IMMOBILISER_A: u64 = 0xE0EF_4FFB_6A7C_23C7;
 /// `(Handle veh, bool) -> void`: clears immobiliser bit 12 when `false`.
 const NATIVE_CLEAR_IMMOBILISER_B: u64 = 0xEF71_85CF_3B34_C7C6;
 
+/// `(Handle veh, i32 modKit) -> void` (`VEHICLE::SET_VEHICLE_MOD_KIT`, RVA `0x04A93DF0`).
+const NATIVE_SET_VEHICLE_MOD_KIT: u64 = 0x3A33_F4F9_46FA_55EE;
+
 /// `(Handle ped, i32 ms)` — Verified GTA VI `TASK_CROUCH` (`CTaskCrouch`, posture mode 1 -> 0).
 const NATIVE_TASK_CROUCH: u64 = 0x6794_53DC_5EB4_A040;
 /// `(Handle ped, bool)` — Verified GTA VI `TASK::CLEAR_PED_TASKS` (clears primary + secondary tasks).
 const NATIVE_CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
+/// `(Handle ped)` — Verified GTA VI `TASK::CLEAR_PED_SECONDARY_TASK` (RVA `0x044BD4D0`, safe even near/in vehicles).
+const NATIVE_CLEAR_PED_SECONDARY_TASK: u64 = 0x06DF_28F8_E893_1309;
+
+/// Verified GTA VI `1.0.2.1` prop attach/detach/delete/collision & ped bone natives.
+const NATIVE_GET_PED_BONE_INDEX: u64 = 0x41A5_51CE_C0BD_72F7; // RVA 0x04BCBFF0
+const NATIVE_ATTACH_ENTITY_TO_ENTITY: u64 = 0x54F8_6920_9464_42C7; // RVA 0x03C05B90 (14-slot verified layout)
+const NATIVE_DETACH_ENTITY: u64 = 0x4071_352C_9B32_1629; // RVA 0x03C071E0
+const NATIVE_SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6; // RVA 0x03C134D0
+const NATIVE_DELETE_ENTITY: u64 = 0x42E6_5B68_B32C_7387; // RVA 0x03C06FF0
+
+/// Verified GTA VI `1.0.2.1` scripted upper-body animation natives (`trainer/char_extras.rs`).
+const NATIVE_DOES_ANIM_DICT_EXIST: u64 = 0xF280_EAF2_AC80_BB34;
+const NATIVE_REQUEST_ANIM_DICT: u64 = 0xCDE0_6B4B_579D_5D52;
+const NATIVE_HAS_ANIM_DICT_LOADED: u64 = 0xFF64_BF35_D800_9017;
+const NATIVE_PLAY_ENTITY_SCRIPTED_ANIM: u64 = 0xB818_030E_885E_113A;
+const NATIVE_STOP_ANIM_TASK: u64 = 0x2BF1_5FF5_6800_C95E;
+
+/// Verified RAGE skeleton bone ID for `SKEL_Spine3` (upper torso carry anchor).
+pub const BONE_SKEL_SPINE3: i32 = 0x60F2;
+
+/// Candidate GTA VI two-handed carry animations (probed via `DOES_ANIM_DICT_EXIST` before ever requesting).
+pub const CARRY_ANIM_CANDIDATES: [(&str, &str); 3] = [
+    ("anim@heists@box_carry@", "idle"),
+    ("anim@mp_carrying", "idle"),
+    ("amb@world_human_janitor@male@idle_a", "idle_a"),
+];
+
+/// Binary-verified 0x90-byte 16-byte-aligned `ScriptedAnimParams` for `PLAY_ENTITY_SCRIPTED_ANIM`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct ScriptedAnimParams {
+    header: u64,
+    anim_dict_hash: u32,
+    anim_clip_hash: u32,
+    start_phase: f32,
+    playback_rate: f32,
+    weight: f32,
+    filter_hash: u32,
+    blend_in_duration: f32,
+    blend_out_duration: f32,
+    duration_ms: i32,
+    pad_2c: [u8; 12],
+    anim_flags: u64,
+    secondary_flags: u64,
+    ik_control_flags: u64,
+    blend_in_override: f32,
+    pad_54: u32,
+    initial_pos: [f32; 3],
+    pad_64: u32,
+    initial_rot: [f32; 3],
+    pad_74: u32,
+    facial_clip_hash: u32,
+    pad_7c: [u32; 3],
+    b_flag: u8,
+    pad_89: [u8; 7],
+}
+
+const _: () = assert!(core::mem::size_of::<ScriptedAnimParams>() == 0x90);
+
+impl ScriptedAnimParams {
+    fn upper_body_loop(dict: u32, clip: u32) -> Self {
+        // AF_LOOPING (1) | AF_UPPERBODY (16) | AF_SECONDARY (32) = 49:
+        // Strictly upper-body movable animation — NEVER locks walking or camera controls!
+        Self {
+            header: 0,
+            anim_dict_hash: dict,
+            anim_clip_hash: clip,
+            start_phase: 0.0,
+            playback_rate: 1.0,
+            weight: 1.0,
+            filter_hash: 0,
+            blend_in_duration: 0.25,
+            blend_out_duration: 0.25,
+            duration_ms: -1,
+            pad_2c: [0; 12],
+            anim_flags: (1 << 0) | (1 << 4) | (1 << 5),
+            secondary_flags: 1,
+            ik_control_flags: 0,
+            blend_in_override: -1.0,
+            pad_54: 0,
+            initial_pos: [0.0; 3],
+            pad_64: 0,
+            initial_rot: [0.0; 3],
+            pad_74: 0,
+            facial_clip_hash: 0,
+            pad_7c: [0; 3],
+            b_flag: 0,
+            pad_89: [0; 7],
+        }
+    }
+}
 
 pub fn should_crouch_for(kind: WorkAnimKind) -> bool {
     matches!(kind, WorkAnimKind::TireWork)
@@ -334,6 +428,28 @@ pub fn is_right_headlight_damaged(g: &Game<'_>, h: ScriptHandle) -> bool {
         .is_some_and(|r| r.bool())
 }
 
+/// Calls `VEHICLE::SET_VEHICLE_MOD_KIT(veh, 0)` so native vehicle customisation items apply cleanly.
+pub fn ensure_mod_kit(g: &Game<'_>, h: ScriptHandle) {
+    let mut a = Args::new();
+    a.handle(h).i32(0);
+    // SAFETY: VEHICLE::SET_VEHICLE_MOD_KIT(Handle, i32) -> void (RVA 0x04A93DF0)
+    let _ = unsafe { g.call_by_hash(NATIVE_SET_VEHICLE_MOD_KIT, &a, 0) };
+}
+
+/// Captures a full live diagnostic snapshot of `veh`, merging persistent per-vehicle `tracked`
+/// detached parts so closing & reopening the hood NEVER loses a detached panel/tire/window.
+pub fn snapshot_vehicle_with_tracked(
+    g: &Game<'_>,
+    veh: &Vehicle<'_>,
+    tracked: Option<&DetachedParts>,
+) -> VehicleDiagnostics {
+    let mut d = snapshot_vehicle(g, veh);
+    if let Some(t) = tracked {
+        d.merge_detached(t);
+    }
+    d
+}
+
 /// Captures a full live diagnostic snapshot of `veh`.
 pub fn snapshot_vehicle(g: &Game<'_>, veh: &Vehicle<'_>) -> VehicleDiagnostics {
     let Ok(h) = veh.handle() else {
@@ -440,4 +556,132 @@ pub fn clear_mechanic_tasks(g: &Game<'_>) {
 /// Plays a subtle native HUD confirmation chime if available in this build (never errors).
 pub fn play_complete_chime(g: &Game<'_>) {
     let _ = viper::audio::play_frontend(g, 0xC39B_8368u32, 0x2290_93E8u32);
+}
+
+// =================================================================================================
+// Verified GTA VI 1.0.2.1 Prop Carry Attachment & Upper-Body Carry Animation Helpers
+// =================================================================================================
+
+pub fn get_ped_bone_index(g: &Game<'_>, ped: ScriptHandle, bone_id: i32) -> Option<i32> {
+    let mut a = Args::new();
+    a.handle(ped).i32(bone_id);
+    // SAFETY: PED::GET_PED_BONE_INDEX(Handle, i32) -> i32 (RVA 0x04BCBFF0)
+    let idx = unsafe { g.call_by_hash(NATIVE_GET_PED_BONE_INDEX, &a, 1) }?.i32();
+    (idx >= 0).then_some(idx)
+}
+
+pub fn set_entity_collision(g: &Game<'_>, entity: ScriptHandle, toggle: bool) {
+    let mut a = Args::new();
+    a.handle(entity).bool(toggle).bool(false);
+    // SAFETY: ENTITY::SET_ENTITY_COLLISION(Handle, bool, bool) -> void (RVA 0x03C134D0)
+    let _ = unsafe { g.call_by_hash(NATIVE_SET_ENTITY_COLLISION, &a, 0) };
+}
+
+/// Attaches a carried car-part prop to the player's upper torso (`SKEL_SPINE3`) with collision off.
+pub fn attach_carry_prop(
+    g: &Game<'_>,
+    prop: ScriptHandle,
+    ped: ScriptHandle,
+    offset: (f32, f32, f32),
+    rot_deg: (f32, f32, f32),
+) -> bool {
+    set_entity_collision(g, prop, false);
+    let bone_idx = get_ped_bone_index(g, ped, BONE_SKEL_SPINE3).unwrap_or(0);
+    let mut a = Args::new();
+    // Verified 14-slot GTA VI 1.0.2.1 layout (`dual-wield`, `driveby-any-weapon`, `rusty-anchor-band`).
+    a.handle(prop)
+        .handle(ped)
+        .i32(bone_idx)
+        .vec3(Vec3::new(offset.0, offset.1, offset.2))
+        .vec3(Vec3::new(rot_deg.0, rot_deg.1, rot_deg.2))
+        .bool(false)
+        .bool(false)
+        .bool(false)
+        .bool(true)
+        .i32(2);
+    // SAFETY: ENTITY::ATTACH_ENTITY_TO_ENTITY (0x54F8_6920_9464_42C7)
+    unsafe { g.call_by_hash(NATIVE_ATTACH_ENTITY_TO_ENTITY, &a, 0) }.is_some()
+}
+
+/// Detaches and deletes a carried prop cleanly so zero objects leak on fit, drop, car entry, or unload.
+pub fn detach_and_delete_prop(g: &Game<'_>, mut prop: ScriptHandle) {
+    let mut det = Args::new();
+    det.handle(prop).bool(false).bool(false);
+    // SAFETY: ENTITY::DETACH_ENTITY (0x4071_352C_9B32_1629)
+    let _ = unsafe { g.call_by_hash(NATIVE_DETACH_ENTITY, &det, 0) };
+
+    // Prefer SDK entity deletion when resolvable; also fall back to ENTITY::DELETE_ENTITY(&mut handle).
+    if let Ok(ent) = g.entity_from_handle(prop) {
+        if ent.delete().is_ok() {
+            return;
+        }
+    }
+    let mut del = Args::new();
+    del.ptr(&mut prop as *mut ScriptHandle);
+    // SAFETY: ENTITY::DELETE_ENTITY(*mut Handle) -> void (RVA 0x03C06FF0)
+    let _ = unsafe { g.call_by_hash(NATIVE_DELETE_ENTITY, &del, 0) };
+}
+
+/// Probes candidate carry anim dicts once via `DOES_ANIM_DICT_EXIST`; returns `(dict_hash, clip_hash)`
+/// ONLY if a verified dictionary exists in this GTA VI build.
+pub fn probe_carry_anim(g: &Game<'_>) -> Option<(u32, u32)> {
+    for &(dict, clip) in &CARRY_ANIM_CANDIDATES {
+        let dh = joaat(dict);
+        let mut a = Args::new();
+        a.u32(dh);
+        // SAFETY: STREAMING::DOES_ANIM_DICT_EXIST(u32) -> bool
+        let exists = unsafe { g.call_by_hash(NATIVE_DOES_ANIM_DICT_EXIST, &a, 1) }
+            .is_some_and(|r| r.bool());
+        if exists {
+            let mut req = Args::new();
+            req.u32(dh);
+            // SAFETY: STREAMING::REQUEST_ANIM_DICT(u32) -> void
+            let _ = unsafe { g.call_by_hash(NATIVE_REQUEST_ANIM_DICT, &req, 0) };
+            return Some((dh, joaat(clip)));
+        }
+    }
+    None
+}
+
+/// Plays a verified upper-body movable carry animation if its dict has finished streaming.
+/// Never blocks walking, steering, or camera controls (`AF_LOOPING | AF_UPPERBODY | AF_SECONDARY`).
+pub fn try_play_carry_anim(g: &Game<'_>, dict_hash: u32, clip_hash: u32) -> bool {
+    let mut chk = Args::new();
+    chk.u32(dict_hash);
+    // SAFETY: STREAMING::HAS_ANIM_DICT_LOADED(u32) -> bool
+    let loaded = unsafe { g.call_by_hash(NATIVE_HAS_ANIM_DICT_LOADED, &chk, 1) }
+        .is_some_and(|r| r.bool());
+    if !loaded {
+        let mut req = Args::new();
+        req.u32(dict_hash);
+        let _ = unsafe { g.call_by_hash(NATIVE_REQUEST_ANIM_DICT, &req, 0) };
+        return false;
+    }
+    let Ok(me) = g.player() else { return false };
+    let Ok(ped) = me.entity().handle() else {
+        return false;
+    };
+    let params = ScriptedAnimParams::upper_body_loop(dict_hash, clip_hash);
+    let mut a = Args::new();
+    a.handle(ped).ptr(&params as *const ScriptedAnimParams);
+    // SAFETY: TASK::PLAY_ENTITY_SCRIPTED_ANIM (0xB818_030E_885E_113A) with binary-verified 0x90 struct
+    unsafe { g.call_by_hash(NATIVE_PLAY_ENTITY_SCRIPTED_ANIM, &a, 0) }.is_some()
+}
+
+/// Stops ONLY the upper-body secondary carry animation (NEVER touches primary tasks or seated drivers!).
+pub fn stop_carry_anim(g: &Game<'_>, dict_clip: Option<(u32, u32)>) {
+    let Ok(me) = g.player() else { return };
+    let Ok(ped) = me.entity().handle() else {
+        return;
+    };
+    if let Some((dh, ch)) = dict_clip {
+        let mut a = Args::new();
+        a.handle(ped).u32(dh).u32(ch).f32(-4.0);
+        // SAFETY: TASK::STOP_ANIM_TASK(Handle, u32, u32, f32) -> void
+        let _ = unsafe { g.call_by_hash(NATIVE_STOP_ANIM_TASK, &a, 0) };
+    }
+    let mut sec = Args::new();
+    sec.handle(ped);
+    // SAFETY: TASK::CLEAR_PED_SECONDARY_TASK(Handle) -> void (safe even when seated!)
+    let _ = unsafe { g.call_by_hash(NATIVE_CLEAR_PED_SECONDARY_TASK, &sec, 0) };
 }

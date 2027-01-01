@@ -33,6 +33,9 @@ pub const MAX_WORK_VEHICLE_SPEED_MPS: f32 = 0.8;
 /// Persistent user workshop settings (synced with `viper_interactive_mechanic.ui.html`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MechanicConfig {
+    /// ON by default: physically spawn & carry verified GTA VI car-part props in your hands
+    /// and walk up to the matching car bone to bolt them on (or carry detached parts away).
+    pub carry_props: bool,
     /// ON by default: lifting any stopped vehicle's hood (or detaching it) automatically activates
     /// Mechanic Mode for that vehicle without needing to open the menu first.
     pub hood_auto_mode: bool,
@@ -51,6 +54,7 @@ pub struct MechanicConfig {
 impl Default for MechanicConfig {
     fn default() -> Self {
         Self {
+            carry_props: true,
             hood_auto_mode: true,
             garage_only: false,
             show_garage_blips: true,
@@ -64,6 +68,203 @@ impl Default for MechanicConfig {
         }
     }
 }
+
+/// Persistent per-vehicle record of parts detached by the player so closing & reopening the hood
+/// (or stepping away and returning) NEVER loses the ability to bolt a detached part back on!
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DetachedParts {
+    pub doors: [bool; 6],
+    pub tyres: [bool; 4],
+    pub windows: [bool; 4],
+}
+
+impl DetachedParts {
+    pub fn is_empty(&self) -> bool {
+        !self.doors.iter().any(|&b| b)
+            && !self.tyres.iter().any(|&b| b)
+            && !self.windows.iter().any(|&b| b)
+    }
+
+    pub fn mark_door_detached(&mut self, slot: DoorSlot) {
+        self.doors[slot.index()] = true;
+    }
+
+    pub fn mark_door_installed(&mut self, slot: DoorSlot) {
+        self.doors[slot.index()] = false;
+    }
+
+    pub fn mark_tyre_removed(&mut self, slot: WheelSlot) {
+        self.tyres[slot.index()] = true;
+    }
+
+    pub fn mark_tyre_mounted(&mut self, slot: WheelSlot) {
+        self.tyres[slot.index()] = false;
+    }
+
+    pub fn mark_all_tyres_mounted(&mut self) {
+        self.tyres = [false; 4];
+    }
+
+    pub fn mark_window_removed(&mut self, slot: WindowSlot) {
+        self.windows[slot.index()] = true;
+    }
+
+    pub fn mark_window_installed(&mut self, slot: WindowSlot) {
+        self.windows[slot.index()] = false;
+    }
+
+    pub fn clear_all(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Verified GTA VI `1.0.2.1` physical car-part prop specification (`trainer/src/data/props.rs`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CarryPropSpec {
+    pub model_hash: u64,
+    pub prop_name: &'static str,
+    pub offset: (f32, f32, f32),
+    pub rot_deg: (f32, f32, f32),
+}
+
+// 100% verified GTA VI 1.0.2.1 64-bit prop hashes from `PROPS` (Groups 16 & 18).
+pub const PROP_CAR_BODY_PANEL: CarryPropSpec = CarryPropSpec {
+    model_hash: 0xD816_DBA6_AA58_FC41, // Scrap Parts Carbodyparts 02A
+    prop_name: "Car Body Panel",
+    offset: (0.12, 0.42, -0.05),
+    rot_deg: (12.0, 0.0, 90.0),
+};
+pub const PROP_CAR_DOOR: CarryPropSpec = CarryPropSpec {
+    model_hash: 0x3070_6764_18D8_BD7C, // Scrap Car Door 01A
+    prop_name: "Car Door",
+    offset: (0.10, 0.46, -0.08),
+    rot_deg: (5.0, 0.0, 90.0),
+};
+pub const PROP_TYRE_NEW: CarryPropSpec = CarryPropSpec {
+    model_hash: 0x2E67_10B3_E217_B1A7, // Tyre New 01A
+    prop_name: "Fresh Tire",
+    offset: (0.05, 0.40, -0.05),
+    rot_deg: (0.0, 90.0, 0.0),
+};
+pub const PROP_SUPER_WHEEL: CarryPropSpec = CarryPropSpec {
+    model_hash: 0xBA96_8934_2E45_0E7F, // Super Furia Wheel 01A
+    prop_name: "Performance Wheel",
+    offset: (0.05, 0.40, -0.05),
+    rot_deg: (0.0, 90.0, 0.0),
+};
+pub const PROP_ENGINE_BLOCK: CarryPropSpec = CarryPropSpec {
+    model_hash: 0x2C35_F747_296C_DB66, // Car Engine Block New 01A
+    prop_name: "Engine Block",
+    offset: (0.0, 0.45, -0.10),
+    rot_deg: (0.0, 0.0, 0.0),
+};
+pub const PROP_CAR_BUMPER: CarryPropSpec = CarryPropSpec {
+    model_hash: 0x22AF_ED65_1EA6_09EB, // Scrap Car Bumper 01D
+    prop_name: "Car Bumper",
+    offset: (0.0, 0.44, -0.06),
+    rot_deg: (0.0, 0.0, 0.0),
+};
+pub const PROP_CAR_EXHAUST: CarryPropSpec = CarryPropSpec {
+    model_hash: 0xCA27_64CD_EC32_E2ED, // Scrap Car Exhaust 01A
+    prop_name: "Exhaust Pipe",
+    offset: (0.06, 0.40, -0.04),
+    rot_deg: (0.0, 15.0, 90.0),
+};
+pub const PROP_CAR_BATTERY: CarryPropSpec = CarryPropSpec {
+    model_hash: 0xBA2B_9740_BF8B_A137, // Battery Car 01A
+    prop_name: "Car Battery",
+    offset: (0.02, 0.38, -0.08),
+    rot_deg: (0.0, 0.0, 0.0),
+};
+pub const PROP_TOOLBOX: CarryPropSpec = CarryPropSpec {
+    model_hash: 0x8DFA_AB9C_EE48_F691, // Toolbox 01A
+    prop_name: "Mechanic Toolbox",
+    offset: (0.04, 0.36, -0.08),
+    rot_deg: (0.0, 0.0, 90.0),
+};
+pub const PROP_SPRAYPAINT: CarryPropSpec = CarryPropSpec {
+    model_hash: 0x481C_00EF_09BD_D2AF, // Spraypaint 01A
+    prop_name: "Spray Paint Can",
+    offset: (0.14, 0.28, -0.02),
+    rot_deg: (0.0, 0.0, 0.0),
+};
+pub const PROP_WASH_BOTTLE: CarryPropSpec = CarryPropSpec {
+    model_hash: 0xE0E8_FD68_B2DA_806D, // Car Cleaning Bottle 01A
+    prop_name: "Car Detail Bottle",
+    offset: (0.14, 0.28, -0.02),
+    rot_deg: (0.0, 0.0, 0.0),
+};
+
+/// Maps any mechanic install/detach operation to its matching verified GTA VI `1.0.2.1` prop
+/// and target vehicle bone zone.
+pub fn carry_spec_for_op(op: MechanicOp) -> (CarryPropSpec, VehiclePartZone) {
+    match op {
+        MechanicOp::InstallDoor(DoorSlot::Hood) | MechanicOp::DetachDoor(DoorSlot::Hood) => {
+            (PROP_CAR_BODY_PANEL, VehiclePartZone::EngineBay)
+        }
+        MechanicOp::InstallDoor(DoorSlot::Trunk) | MechanicOp::DetachDoor(DoorSlot::Trunk) => {
+            (PROP_CAR_BODY_PANEL, VehiclePartZone::Door(DoorSlot::Trunk))
+        }
+        MechanicOp::InstallDoor(slot) | MechanicOp::DetachDoor(slot) => {
+            (PROP_CAR_DOOR, VehiclePartZone::Door(slot))
+        }
+        MechanicOp::MountTyre(slot) | MechanicOp::RemoveTyre(slot) => {
+            (PROP_TYRE_NEW, VehiclePartZone::Wheel(slot))
+        }
+        MechanicOp::MountAllTyres | MechanicOp::SetBulletproofTyres(_) => {
+            (PROP_SUPER_WHEEL, VehiclePartZone::Wheel(WheelSlot::FrontLeft))
+        }
+        MechanicOp::ServiceEngine | MechanicOp::FullOverhaul => {
+            (PROP_ENGINE_BLOCK, VehiclePartZone::EngineBay)
+        }
+        MechanicOp::ServicePetrolTank => (PROP_CAR_BATTERY, VehiclePartZone::EngineBay),
+        MechanicOp::ApplyTuneStage(_) => (PROP_TOOLBOX, VehiclePartZone::EngineBay),
+        MechanicOp::RepairBody => (PROP_CAR_BUMPER, VehiclePartZone::BodyExterior),
+        MechanicOp::WashVehicle => (PROP_WASH_BOTTLE, VehiclePartZone::BodyExterior),
+        MechanicOp::ApplyRespray(_) => (PROP_SPRAYPAINT, VehiclePartZone::BodyExterior),
+        MechanicOp::InstallWindow(w) | MechanicOp::RemoveWindow(w) => {
+            let door = match w {
+                WindowSlot::FrontLeft => DoorSlot::FrontLeft,
+                WindowSlot::FrontRight => DoorSlot::FrontRight,
+                WindowSlot::RearLeft => DoorSlot::RearLeft,
+                WindowSlot::RearRight => DoorSlot::RearRight,
+            };
+            (PROP_CAR_BODY_PANEL, VehiclePartZone::Door(door))
+        }
+        MechanicOp::ToggleCustomItem { .. } => (PROP_CAR_EXHAUST, VehiclePartZone::BodyExterior),
+        MechanicOp::OpenDoor(slot) | MechanicOp::CloseDoor(slot) => {
+            (PROP_TOOLBOX, VehiclePartZone::Door(slot))
+        }
+    }
+}
+
+/// Human-friendly short part label for HUD carry prompts (`"Front-Left Door"`, `"Stage 3 Race Tune"`).
+pub fn carry_part_label(op: MechanicOp) -> String {
+    match op {
+        MechanicOp::InstallDoor(s) | MechanicOp::DetachDoor(s) => String::from(s.name()),
+        MechanicOp::MountTyre(w) | MechanicOp::RemoveTyre(w) => String::from(w.name()),
+        MechanicOp::MountAllTyres => String::from("Fresh Tire Set"),
+        MechanicOp::SetBulletproofTyres(true) => String::from("Bulletproof Kevlar Tires"),
+        MechanicOp::SetBulletproofTyres(false) => String::from("Standard Street Tires"),
+        MechanicOp::InstallWindow(w) | MechanicOp::RemoveWindow(w) => String::from(w.name()),
+        MechanicOp::ServiceEngine => String::from("Fresh Engine Parts"),
+        MechanicOp::ServicePetrolTank => String::from("Fuel Line & Tank Kit"),
+        MechanicOp::RepairBody => String::from("Bodywork & Bumper Kit"),
+        MechanicOp::WashVehicle => String::from("Detailing Kit"),
+        MechanicOp::FullOverhaul => String::from("Full Overhaul Kit"),
+        MechanicOp::ApplyTuneStage(i) => format!("{} ECU Tune", TuneStage::from_index(i as usize).name),
+        MechanicOp::ApplyRespray(i) => {
+            let name = RESPRAY_PRESETS.get(i as usize).map_or("Shop Paint", |p| p.name);
+            format!("{name} Paint")
+        }
+        MechanicOp::ToggleCustomItem { hash, .. } => format!("Custom Part ({hash:#010X})"),
+        MechanicOp::OpenDoor(s) | MechanicOp::CloseDoor(s) => String::from(s.name()),
+    }
+}
+
+/// Maximum valid distance (m) from vehicle center for a bone world position to be trusted.
+/// Prevents detached/dropped doors lying away from the vehicle from pulling the reinstall zone away!
+pub const MAX_TRUSTED_BONE_OFFSET_M: f32 = 4.5;
 
 /// Hood angle ratio threshold above which a vehicle's hood is considered open (`DOOR_HOOD = 4`).
 pub const HOOD_OPEN_THRESHOLD: f32 = 0.15;
@@ -643,11 +844,17 @@ pub fn resolve_closest_zone(
     };
 
     // Engine bay (slight priority when standing at the front so hood/engine wins cleanly over front wheels).
-    let engine_pt = bones
-        .engine
-        .filter(|p| p.is_nonzero())
-        .or_else(|| bones.doors[DoorSlot::Hood.index()].filter(|p| p.is_nonzero()))
-        .unwrap_or_else(|| world_from_local(veh_pos, basis, (0.0, 2.0, 0.35)));
+    let bone_near_veh = |opt: Option<Pt3>| {
+        opt.filter(|p| p.is_nonzero() && p.dist(veh_pos) <= MAX_TRUSTED_BONE_OFFSET_M)
+    };
+    let engine_pt = if diag.door_broken[DoorSlot::Hood.index()] {
+        bone_near_veh(bones.engine)
+            .unwrap_or_else(|| world_from_local(veh_pos, basis, (0.0, 2.0, 0.35)))
+    } else {
+        bone_near_veh(bones.engine)
+            .or_else(|| bone_near_veh(bones.doors[DoorSlot::Hood.index()]))
+            .unwrap_or_else(|| world_from_local(veh_pos, basis, (0.0, 2.0, 0.35)))
+    };
     consider(VehiclePartZone::EngineBay, engine_pt, -0.18);
 
     // Side doors and trunk (hood is handled under EngineBay so front-end prompts stay unified).
@@ -661,9 +868,14 @@ pub fn resolve_closest_zone(
         if !diag.door_exists[slot.index()] && !diag.door_broken[slot.index()] {
             continue;
         }
-        let pt = bones.doors[slot.index()]
-            .filter(|p| p.is_nonzero())
-            .unwrap_or_else(|| world_from_local(veh_pos, basis, slot.local_fallback()));
+        // CRITICAL: When a door is detached/broken, ALWAYS anchor the reinstall zone at the
+        // vehicle-local doorway so a missing or ground-dropped bone can NEVER make reinstall unreachable!
+        let pt = if diag.door_broken[slot.index()] {
+            world_from_local(veh_pos, basis, slot.local_fallback())
+        } else {
+            bone_near_veh(bones.doors[slot.index()])
+                .unwrap_or_else(|| world_from_local(veh_pos, basis, slot.local_fallback()))
+        };
         consider(VehiclePartZone::Door(slot), pt, -0.05);
     }
 
@@ -675,8 +887,7 @@ pub fn resolve_closest_zone(
             {
                 continue;
             }
-            let pt = bones.wheels[slot.index()]
-                .filter(|p| p.is_nonzero())
+            let pt = bone_near_veh(bones.wheels[slot.index()])
                 .unwrap_or_else(|| world_from_local(veh_pos, basis, slot.local_fallback()));
             // Broken/flat tires get a slight bias so mounting a replacement tire feels effortless.
             let bias = if diag.tyre_burst[slot.index()] {
@@ -758,6 +969,26 @@ impl Default for VehicleDiagnostics {
 }
 
 impl VehicleDiagnostics {
+    /// Merges persistent tracked detached parts into live native diagnostics so closing & reopening
+    /// the hood NEVER loses track of a detached door, hood, trunk, tire, or window.
+    pub fn merge_detached(&mut self, tracked: &DetachedParts) {
+        for i in 0..6 {
+            if tracked.doors[i] {
+                self.door_broken[i] = true;
+                self.door_exists[i] = true;
+            }
+        }
+        for i in 0..4 {
+            if tracked.tyres[i] {
+                self.tyre_burst[i] = true;
+                self.tyre_on_rim[i] = true;
+            }
+            if tracked.windows[i] {
+                self.window_intact[i] = false;
+            }
+        }
+    }
+
     pub fn engine_pct(&self) -> u8 {
         ((self.engine_hp.clamp(0.0, 1000.0) / 10.0) + 0.5) as u8
     }
@@ -1965,5 +2196,61 @@ mod tests {
             basis,
             2.6
         ));
+    }
+
+    #[test]
+    fn detached_part_persists_across_hood_close_reopen_and_drifted_bone() {
+        let mut tracked = DetachedParts::default();
+        tracked.mark_door_detached(DoorSlot::FrontLeft);
+        tracked.mark_tyre_removed(WheelSlot::RearRight);
+
+        // Simulate live native returning false after hood close/reopen + broken bone 12m away.
+        let mut diag = VehicleDiagnostics::default();
+        diag.door_exists[DoorSlot::FrontLeft.index()] = false;
+        diag.door_broken[DoorSlot::FrontLeft.index()] = false;
+        diag.merge_detached(&tracked);
+
+        assert!(diag.door_broken[DoorSlot::FrontLeft.index()]);
+        assert!(diag.door_exists[DoorSlot::FrontLeft.index()]);
+        assert!(diag.tyre_burst[WheelSlot::RearRight.index()]);
+
+        let mut bones = VehicleBonePositions::default();
+        bones.doors[DoorSlot::FrontLeft.index()] = Some(Pt3::new(12.0, 0.0, 0.0)); // dropped 12m away!
+        let hit = resolve_closest_zone(
+            Pt3::new(-1.35, 0.35, 0.1),
+            Pt3::ZERO,
+            unit_basis(),
+            &bones,
+            &diag,
+            2.6,
+        )
+        .expect("broken door reinstall zone must still resolve at doorway");
+        assert_eq!(hit.zone, VehiclePartZone::Door(DoorSlot::FrontLeft));
+
+        let p = prompts_for_zone(hit.zone, &diag);
+        assert_eq!(p.primary_op, MechanicOp::InstallDoor(DoorSlot::FrontLeft));
+
+        // Installing clears only that slot.
+        tracked.mark_door_installed(DoorSlot::FrontLeft);
+        assert!(!tracked.doors[DoorSlot::FrontLeft.index()]);
+        assert!(tracked.tyres[WheelSlot::RearRight.index()]);
+    }
+
+    #[test]
+    fn verified_carry_props_map_every_part_operation_cleanly() {
+        let (door_prop, door_zone) = carry_spec_for_op(MechanicOp::InstallDoor(DoorSlot::FrontLeft));
+        assert_eq!(door_prop.model_hash, PROP_CAR_DOOR.model_hash);
+        assert_eq!(door_zone, VehiclePartZone::Door(DoorSlot::FrontLeft));
+
+        let (hood_prop, hood_zone) = carry_spec_for_op(MechanicOp::InstallDoor(DoorSlot::Hood));
+        assert_eq!(hood_prop.model_hash, PROP_CAR_BODY_PANEL.model_hash);
+        assert_eq!(hood_zone, VehiclePartZone::EngineBay);
+
+        let (tire_prop, tire_zone) = carry_spec_for_op(MechanicOp::MountTyre(WheelSlot::FrontRight));
+        assert_eq!(tire_prop.model_hash, PROP_TYRE_NEW.model_hash);
+        assert_eq!(tire_zone, VehiclePartZone::Wheel(WheelSlot::FrontRight));
+
+        let (eng_prop, _) = carry_spec_for_op(MechanicOp::ServiceEngine);
+        assert_eq!(eng_prop.model_hash, PROP_ENGINE_BLOCK.model_hash);
     }
 }

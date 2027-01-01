@@ -154,11 +154,22 @@
 <body>
   <div class="header">
     <div class="title">Interactive Mechanic</div>
-    <span class="badge">Hood-Up Mode &bull; 32 Garages &bull; Work Orders</span>
+    <span class="badge">Carry Props &bull; Bone Picker &bull; Hood-Up Mode</span>
   </div>
 
   <div class="card">
-    <div class="section-label">Hood-Up Mode &amp; Garages</div>
+    <div class="section-label">Hood-Up Mode, Carry Props &amp; Garages</div>
+
+    <div class="row">
+      <div>
+        <div class="label">Carry Part Props in Hands (Walk Up to Fit)</div>
+        <div class="desc">ON (Default): Choosing a replacement door, hood, tire, engine, tune, exhaust, or paint puts the real 3D GTA VI part prop in your hands so you walk up to the car bone and press <code>[E]</code> / <code>D-Pad Right</code> to bolt it on (and detaching parts puts them in your hands to carry away). OFF: Installs directly.</div>
+      </div>
+      <label class="switch">
+        <input type="checkbox" id="carry_props" checked />
+        <span class="slider"></span>
+      </label>
+    </div>
 
     <div class="row">
       <div>
@@ -277,9 +288,10 @@
 
   <div class="card">
     <p class="note">
-      <strong>How to Play:</strong> Park any car, step out, walk to the <strong>front hood</strong>, and press
-      <code>E</code> / <code>D-Pad Right</code> to <strong>Pop Hood (Start Mechanic Work)</strong> — or pop the hood with VIper Trainer!
-      Once the hood is up, walk around the engine, doors, trunk, and wheels to take parts off or bolt new ones on. Close the hood when finished, or open the menu for Customer Work Orders &amp; all 32 Leonida Mechanic Garages!
+      <strong>How to Play:</strong> Park any car (right outside a Pay 'n' Spray bay or anywhere), step out, and press
+      <code>E</code> / <code>D-Pad Right</code> at the <strong>front hood</strong> to <strong>Pop Hood (Start Mechanic Work)</strong>!
+      Detach parts into your hands, or open the menu &rarr; <strong>Choose Part for Current Bone</strong> to pick specific parts,
+      tunes, custom mods, and paint — carry the real 3D part in your hands and walk up to the car bone to fit it!
     </p>
   </div>
 
@@ -288,6 +300,7 @@
 <script>
 (function () {
   const BOOL_FIELDS = [
+    ["carry_props", true],
     ["hood_auto_mode", true],
     ["garage_only", false],
     ["show_garage_blips", true],

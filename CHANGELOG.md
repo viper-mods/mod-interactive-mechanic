@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.1.0-beta.5
+
+- **FIX — Detached Parts Always Reinstallable After Closing & Reopening Hood**:
+  - Added persistent per-vehicle `DetachedParts` tracking (evicted only when a vehicle despawns — never cleared on hood close/reopen or Off Duty) merged with live GTA VI native state (`IS_VEHICLE_DOOR_BROKEN`, `IS_VEHICLE_DOOR_DAMAGED`, `IS_VEHICLE_TYRE_BURST`, `IS_VEHICLE_WINDOW_INTACT`).
+  - Anchored broken/detached doors, hood, and trunk to vehicle-local doorway geometry (and ignored stale detached bone coordinates > 4.5 m from the vehicle) so reinstall zones never drift or vanish after closing and reopening the hood.
+- **NEW — Choose Specific Custom Parts to Install Right at Each Bone**:
+  - Added a context-aware **Bone Part Picker** (`Choose Part for Current Bone`) that detects your current zone (`Engine Bay / Hood`, `Doors`, `Trunk`, `Wheels / Tires`, `Exhaust / Rear`) and lets you choose specific ECU/Turbo tune stages directly (`Stock` through `Stage 5 Drag`), specific shop respray colors, panel/tire/window swaps, and live GTA VI native vehicle custom items (`SET_VEHICLE_MOD_KIT(veh, 0)` + `add_custom_item` / `remove_custom_item`).
+- **NEW — Physically Carry Car Part Props in Your Hands & Walk Up to Fit Them (FiveM `jim-mechanic` / `jg-mechanic` Style!)**:
+  - Uses 100% verified GTA VI `1.0.2.1` auto-part prop models (`Scrap Car Door 01A`, `Scrap Parts Carbodyparts 02A`, `Tyre New 01A`, `Super Furia Wheel 01A`, `Car Engine Block New 01A`, `Scrap Car Bumper 01D`, `Scrap Car Exhaust 01A`, `Battery Car 01A`, `Spraypaint 01A`, `Car Cleaning Bottle 01A`, `Toolbox 01A`).
+  - Choosing any part to install puts that physical 3D prop into your hands (collision disabled, attached to `SKEL_SPINE3`, optional upper-body movable carry anim probed via `DOES_ANIM_DICT_EXIST` — never locks walking or camera controls); walk to the target bone on the car and press `[E] / D-Pad Right` (`Fit <Part>`) to bolt it on!
+  - Detaching a door, hood, trunk, or tire puts the removed part in your hands so you can carry it away and set it down (`[E] / D-Pad Right: Set Down`) or walk back to re-mount it.
+  - Added **Carry Props in Hands** toggle (`ON` by default) in Workshop Settings & VIper Launcher UI, plus **Drop Carried Part** menu action / hotkey (`drop_carried_part`) and automatic clean prop detach/delete on vehicle entry, death, or mod unload.
+- **Polish**: Updated Pay 'n' Spray arrival toast to remind players to park right outside the bay so vanilla Pay 'n' Spray doesn't auto-trigger.
+
 ## v0.1.0-beta.4
 
 - **NEW — Hood-Up Auto-Mechanic Mode (ON by default, FiveM `jg-mechanic` / `jim-mechanic` style!)**:
