@@ -1,4 +1,4 @@
-//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.0-beta):
+//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.0-beta.2):
 //! Hands-on FiveM-inspired vehicle mechanic mod for GTA VI `1.0.2.1`.
 //!
 //! Walk around any vehicle on foot to inspect and work on exact physical parts by GTA VI skeleton
@@ -31,10 +31,11 @@ use viper::{
 };
 
 use crate::core_logic::{
-    format_progress_bar, group_custom_slots, prompts_for_zone, resolve_closest_zone, CareerStats,
-    DoorSlot, JobTier, MechanicConfig, MechanicOp, Pt3, SurgicalRestorePlan, TuneStage,
-    VehicleDiagnostics, WheelSlot, WindowSlot, WorkOrderProgress, ZoneHit, ZonePrompts,
-    PROMPT_RADIUS_DEFAULT_M, RESPRAY_PRESETS, TUNE_STAGES, WORK_DURATION_DEFAULT_MS,
+    bounded_crouch_ms, format_progress_bar, group_custom_slots, prompts_for_zone,
+    resolve_closest_zone, CareerStats, DoorSlot, JobTier, MechanicConfig, MechanicOp, Pt3,
+    SurgicalRestorePlan, TuneStage, VehicleDiagnostics, WheelSlot, WindowSlot, WorkOrderProgress,
+    ZoneHit, ZonePrompts, PROMPT_RADIUS_DEFAULT_M, RESPRAY_PRESETS, TUNE_STAGES,
+    WORK_DURATION_DEFAULT_MS,
 };
 
 #[cfg(not(test))]
@@ -57,9 +58,10 @@ const STORE_INSTALLED: &str = "career.parts_installed";
 const STORE_REMOVED: &str = "career.parts_removed";
 const STORE_EARNED: &str = "career.total_earned";
 
-// Context button prompt names.
+// Context button prompt name (single unobtrusive `[E]` / `D-Pad Right` context prompt).
 const PROMPT_PRIMARY: &str = "mechanic_interact";
-const PROMPT_SECONDARY: &str = "mechanic_secondary";
+/// Lightweight heartbeat interval (ms); avoids per-frame native spam.
+const HEARTBEAT_MS: u64 = 350;
 
 // Menu page IDs.
 const PAGE_MAIN: u32 = 0;
@@ -151,8 +153,8 @@ struct ModState {
     listed_custom_slots: Vec<(u32, usize, usize)>,
     /// Rolling counter to diversify spawned Customer Work Order models.
     job_seed: usize,
-    /// Counter for throttling menu live ticks.
-    last_menu_refresh_ms: u64,
+    /// Cached `(model_hash, display_name)` to avoid rescanning the full vehicle catalog repeatedly.
+    cached_model_name: Option<(u64, String)>,
 }
 
 impl ModState {
@@ -172,7 +174,7 @@ impl ModState {
             listed_custom_items: Vec::new(),
             listed_custom_slots: Vec::new(),
             job_seed: 0,
-            last_menu_refresh_ms: 0,
+            cached_model_name: None,
         }
     }
 
@@ -217,17 +219,26 @@ fn to_pt3(v: Vec3) -> Pt3 {
     Pt3::new(v.x, v.y, v.z)
 }
 
-fn vehicle_display_name(g: &Game<'_>, veh: &Vehicle<'_>) -> String {
+fn vehicle_display_name(g: &Game<'_>, state: &Rc<RefCell<ModState>>, veh: &Vehicle<'_>) -> String {
     if let Ok(model) = veh.model() {
+        let hash = model.hash();
+        if let Some((cached_h, ref cached_name)) = state.borrow().cached_model_name {
+            if cached_h == hash {
+                return cached_name.clone();
+            }
+        }
         for vm in g.vehicle_models() {
             if vm.model == model {
                 let lbl = vm.label();
                 if !lbl.is_empty() && viper::menu::drawable(&lbl) {
+                    state.borrow_mut().cached_model_name = Some((hash, lbl.clone()));
                     return lbl;
                 }
             }
         }
-        return format!("{model}");
+        let fallback = format!("{model}");
+        state.borrow_mut().cached_model_name = Some((hash, fallback.clone()));
+        return fallback;
     }
     String::from("Vehicle")
 }
@@ -264,7 +275,6 @@ fn resolve_vehicle_zone(
 
 fn withdraw_all_prompts(g: &Game<'_>, st: &mut ModState) {
     g.withdraw_prompt(PROMPT_PRIMARY);
-    g.withdraw_prompt(PROMPT_SECONDARY);
     st.proximity = None;
 }
 
@@ -489,16 +499,19 @@ fn execute_op_now(
     Ok(())
 }
 
-/// Starts either an instant door toggle or a timed animated mechanic work job.
+/// Starts either an instant door toggle or a timed mechanic work job.
+/// Returns `Ok(true)` if an animated timed job was started (so callers from the menu can close
+/// the menu immediately and release all PC/gamepad controls).
 fn begin_mechanic_op(
     g: &Game<'_>,
     state: &Rc<RefCell<ModState>>,
     veh: &Vehicle<'_>,
     op: MechanicOp,
-) -> Result<()> {
+) -> Result<bool> {
     let h = veh.handle()?;
     if op.is_instant() {
-        return execute_op_now(g, state, h, op);
+        execute_op_now(g, state, h, op)?;
+        return Ok(false);
     }
 
     let (cfg, already_busy) = {
@@ -507,10 +520,10 @@ fn begin_mechanic_op(
     };
     if already_busy {
         let _ = g.notify("Mechanic: Finish your current repair first!");
-        return Ok(());
+        return Ok(false);
     }
 
-    // Pre-check cash before starting the animation so the player doesn't waste time.
+    // Pre-check cash before starting the timed job so the player doesn't waste time.
     if cfg.paid_parts && op.part_cost() > 0 {
         let have = g.player().ok().and_then(|p| p.cash().ok()).unwrap_or(0);
         if have < op.part_cost() {
@@ -518,7 +531,7 @@ fn begin_mechanic_op(
                 "Mechanic: Need ${} for parts (wallet has ${have}).",
                 op.part_cost()
             ));
-            return Ok(());
+            return Ok(false);
         }
     }
 
@@ -539,24 +552,24 @@ fn begin_mechanic_op(
         natives::set_door_open(g, h, DoorSlot::Hood, false, false);
     }
 
-    // If the player is seated inside the vehicle, apply directly without playing a standing animation.
+    // If the player is seated inside the vehicle, apply directly without starting a foot timer.
     if in_car {
-        return execute_op_now(g, state, h, op);
+        execute_op_now(g, state, h, op)?;
+        return Ok(false);
     }
 
     let anchor = to_pt3(me.position()?);
-    let _ = me.face(&veh.entity(), Some(500));
 
+    // Optional bounded crouch on low wheel/tire work ONLY (never infinite scenarios or Ped::face
+    // which lock PC/gamepad locomotion!).
     let mut playing_anim = false;
-    if cfg.play_animations {
-        if let Some(scen) = natives::scenario_hash_for(op.anim_kind()) {
-            natives::start_mechanic_scenario(g, scen);
-            playing_anim = true;
-        }
+    if cfg.play_animations && natives::should_crouch_for(op.anim_kind()) {
+        natives::start_bounded_crouch(g, bounded_crouch_ms(cfg.work_duration_ms));
+        playing_anim = true;
     }
 
     let bar = format_progress_bar(0.0, 12);
-    let sub = g.subtitle(&format!("{bar}  {}", op.progress_label()), 500).ok();
+    let sub = g.subtitle(&format!("{bar}  {}", op.progress_label()), 600).ok();
 
     let mut st = state.borrow_mut();
     withdraw_all_prompts(g, &mut st);
@@ -569,7 +582,7 @@ fn begin_mechanic_op(
         subtitle: sub,
         playing_anim,
     });
-    Ok(())
+    Ok(true)
 }
 
 fn cancel_active_job(g: &Game<'_>, st: &mut ModState, reason: Option<&str>) {
@@ -578,7 +591,7 @@ fn cancel_active_job(g: &Game<'_>, st: &mut ModState, reason: Option<&str>) {
             g.remove_subtitle(sub);
         }
         if job.playing_anim {
-            natives::stop_mechanic_scenario(g);
+            natives::clear_mechanic_tasks(g);
         }
         if let Some(msg) = reason {
             let _ = g.notify(msg);
@@ -770,7 +783,7 @@ fn check_work_order_completion(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
 }
 
 // =================================================================================================
-// 120 ms Heartbeat (Timed Jobs, Async Order Spawns, Walk-Around Prompts)
+// 350 ms Heartbeat (Timed Jobs, Async Order Spawns, Walk-Around Prompts)
 // =================================================================================================
 
 fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flow> {
@@ -845,7 +858,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
                             g.remove_subtitle(sub);
                         }
                         if f.playing_anim {
-                            natives::stop_mechanic_scenario(g);
+                            natives::clear_mechanic_tasks(g);
                         }
                         Some((f.veh, f.op))
                     } else {
@@ -858,7 +871,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
                     if let Some(old) = job.subtitle.take() {
                         g.remove_subtitle(old);
                     }
-                    job.subtitle = g.subtitle(&text, 350).ok();
+                    job.subtitle = g.subtitle(&text, 550).ok();
                     None
                 }
             }
@@ -872,7 +885,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         return Ok(Flow::Continue);
     }
 
-    // 3. Walk-around proximity detection when on foot near a vehicle.
+    // 3. Walk-around proximity detection when on foot near a vehicle (skipped while any menu is open).
     let (enabled, radius, busy) = {
         let st = state.borrow();
         (
@@ -881,7 +894,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
             st.active_job.is_some(),
         )
     };
-    if !enabled || busy {
+    if !enabled || busy || viper::host::any_menu_blocking() {
         let mut st = state.borrow_mut();
         if st.proximity.is_some() {
             withdraw_all_prompts(g, &mut st);
@@ -922,11 +935,6 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
 
     let prompts = prompts_for_zone(hit.zone, &diag);
     let _ = g.offer_prompt(PROMPT_PRIMARY, &prompts.primary_label);
-    if let Some(sec) = &prompts.secondary_label {
-        let _ = g.offer_prompt(PROMPT_SECONDARY, sec);
-    } else {
-        g.withdraw_prompt(PROMPT_SECONDARY);
-    }
 
     state.borrow_mut().proximity = Some(ProximityTarget { veh: veh_h, prompts });
 
@@ -947,13 +955,33 @@ impl MechanicMenu {
         find_target_vehicle(g, rad + 4.5)
     }
 
+    /// Runs `op` on `veh` and immediately closes the mod menu whenever a timed job starts so
+    /// PC & gamepad controls unlock immediately while the player works on the vehicle.
+    fn run_op(&self, g: &Game<'_>, m: &mut Menu, veh: &Vehicle<'_>, op: MechanicOp) -> bool {
+        if matches!(begin_mechanic_op(g, &self.state, veh, op), Ok(true)) {
+            m.close();
+            true
+        } else {
+            false
+        }
+    }
+
     fn build_main_page(&self, g: &Game<'_>) -> Page {
-        let st = self.state.borrow();
+        let (enabled, prompt_radius_m, paid_parts, career, wo_veh) = {
+            let st = self.state.borrow();
+            (
+                st.cfg.enabled,
+                st.cfg.prompt_radius_m,
+                st.cfg.paid_parts,
+                st.career,
+                st.work_order.as_ref().map(|w| w.veh),
+            )
+        };
         let target = self.target_vehicle(g);
         let (veh_detail, veh_desc) = if let Some(ref v) = target {
-            let name = vehicle_display_name(g, v);
+            let name = vehicle_display_name(g, &self.state, v);
             let diag = natives::snapshot_vehicle(g, v);
-            let zone_txt = resolve_vehicle_zone(g, v, &diag, st.cfg.prompt_radius_m)
+            let zone_txt = resolve_vehicle_zone(g, v, &diag, prompt_radius_m)
                 .map(|z| z.zone.label())
                 .unwrap_or("Nearby");
             (
@@ -973,20 +1001,20 @@ impl MechanicMenu {
             )
         };
 
-        let wo_detail = if let Some(wo) = &st.work_order {
-            if let Some(v) = g.vehicle_from_handle(wo.veh) {
+        let wo_detail = if let Some(veh_h) = wo_veh {
+            if let Some(v) = g.vehicle_from_handle(veh_h) {
                 let p = WorkOrderProgress::evaluate(&natives::snapshot_vehicle(g, &v));
                 format!("Active ({}/{})", p.done_items, p.total_items)
             } else {
                 String::from("Active")
             }
         } else {
-            format!("{} jobs", st.career.jobs_completed)
+            format!("{} jobs", career.jobs_completed)
         };
 
         let rows = vec![
-            Row::toggle("Mechanic Walk-Around Mode", st.cfg.enabled).description(
-                "Shows live context prompts ([E]/(X) & [G]/(LB)) as you walk around a vehicle's engine, doors, hood, trunk, and wheels.",
+            Row::toggle("Mechanic Walk-Around Mode", enabled).description(
+                "Shows a single non-conflicting context prompt ([E] / D-Pad Right) as you walk around a vehicle's engine, doors, hood, trunk, and wheels.",
             ),
             Row::submenu("Live Diagnostics & Inspection")
                 .detail(veh_detail)
@@ -1019,19 +1047,24 @@ impl MechanicMenu {
                 .detail(wo_detail)
                 .description(format!(
                     "Rank: {} | Parts Installed: {} | Removed: {} | Earned: ${}",
-                    st.career.rank_title(),
-                    st.career.parts_installed,
-                    st.career.parts_removed,
-                    st.career.total_earned
+                    career.rank_title(),
+                    career.parts_installed,
+                    career.parts_removed,
+                    career.total_earned
                 )),
             Row::submenu("Workshop Settings")
-                .detail(if st.cfg.paid_parts {
+                .detail(if paid_parts {
                     "Paid Parts"
                 } else {
                     "Free Shop"
                 })
                 .description(
-                    "Configure work duration, prompt radius, paid vs free parts, auto-open hood, dropped panels, and GTA VI mechanic animations.",
+                    "Configure work duration, prompt radius, paid vs free parts, auto-open hood, dropped panels, and optional wheel crouch.",
+                ),
+            Row::action("Cancel Job & Clear Ped Tasks (Unstuck)")
+                .detail("Reset")
+                .description(
+                    "Cancels any active mechanic job, clears prompts, releases ped tasks, and closes this menu if controls ever feel stuck.",
                 ),
         ];
         Page::new(
@@ -1050,7 +1083,7 @@ impl MechanicMenu {
                     .description("Walk next to a vehicle or spawn a Customer Work Order first.")],
             );
         };
-        let name = vehicle_display_name(g, &veh);
+        let name = vehicle_display_name(g, &self.state, &veh);
         let d = natives::snapshot_vehicle(g, &veh);
         let rows = vec![
             Row::action("Target Vehicle")
@@ -1535,8 +1568,8 @@ impl MechanicMenu {
             Row::toggle("Drop Removed Panels on Ground", cfg.drop_removed_panels).description(
                 "ON = Detached doors/hood/trunk drop physically on the ground. OFF = Cleanly unbolted into workshop.",
             ),
-            Row::toggle("Play GTA VI Mechanic Animations", cfg.play_animations).description(
-                "Plays authentic GTA VI mechanic scenarios during timed part installs & repairs.",
+            Row::toggle("Crouch During Wheel Work", cfg.play_animations).description(
+                "Optional short bounded crouch while changing tires (OFF by default so movement & camera stay 100% free).",
             ),
         ];
         Page::new(PAGE_SETTINGS, "Workshop Settings", rows)
@@ -1571,23 +1604,8 @@ impl MenuHandler for MechanicMenu {
         Ok(self.build_main_page(g))
     }
 
-    fn tick(&mut self, g: &Game<'_>, m: &mut Menu) {
-        let now = g.now_ms();
-        let should = {
-            let mut st = self.state.borrow_mut();
-            if now.saturating_sub(st.last_menu_refresh_ms) >= 650 {
-                st.last_menu_refresh_ms = now;
-                true
-            } else {
-                false
-            }
-        };
-        if should {
-            self.refresh_current_page(g, m);
-        }
-    }
-
     fn event(&mut self, g: &Game<'_>, m: &mut Menu, event: Event) -> Result<()> {
+        let mut closed = false;
         match event {
             Event::Toggled { page, row, on } => {
                 match (page, row) {
@@ -1611,12 +1629,7 @@ impl MenuHandler for MechanicMenu {
                     }
                     (PAGE_WHEELS, 5) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let _ = begin_mechanic_op(
-                                g,
-                                &self.state,
-                                &v,
-                                MechanicOp::SetBulletproofTyres(on),
-                            );
+                            closed |= self.run_op(g, m, &v, MechanicOp::SetBulletproofTyres(on));
                         }
                     }
                     (PAGE_SETTINGS, 2) => {
@@ -1641,11 +1654,13 @@ impl MenuHandler for MechanicMenu {
                     }
                     _ => {}
                 }
-                self.refresh_current_page(g, m);
+                if !closed {
+                    self.refresh_current_page(g, m);
+                }
             }
             Event::Selected { page, row } => {
                 match (page, row) {
-                    // Main submenus
+                    // Main submenus & unstuck reset
                     (PAGE_MAIN, 1) => m.push(self.build_diagnostics_page(g)),
                     (PAGE_MAIN, 2) => m.push(self.build_engine_page(g)),
                     (PAGE_MAIN, 3) => m.push(self.build_panels_page(g)),
@@ -1653,44 +1668,49 @@ impl MenuHandler for MechanicMenu {
                     (PAGE_MAIN, 5) => m.push(self.build_custom_page(g)),
                     (PAGE_MAIN, 6) => m.push(self.build_work_orders_page(g)),
                     (PAGE_MAIN, 7) => m.push(self.build_settings_page()),
+                    (PAGE_MAIN, 8) => {
+                        {
+                            let mut st = self.state.borrow_mut();
+                            cancel_active_job(g, &mut st, None);
+                            withdraw_all_prompts(g, &mut st);
+                        }
+                        natives::clear_mechanic_tasks(g);
+                        m.close();
+                        closed = true;
+                        let _ = g.notify(
+                            "Interactive Mechanic: Active job cleared & ped tasks reset.",
+                        );
+                    }
 
                     // Diagnostics quick repairs
                     (PAGE_DIAGNOSTICS, 1) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let _ =
-                                begin_mechanic_op(g, &self.state, &v, MechanicOp::ServiceEngine);
+                            closed |= self.run_op(g, m, &v, MechanicOp::ServiceEngine);
                         }
                     }
                     (PAGE_DIAGNOSTICS, 2) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let _ = begin_mechanic_op(g, &self.state, &v, MechanicOp::RepairBody);
+                            closed |= self.run_op(g, m, &v, MechanicOp::RepairBody);
                         }
                     }
                     (PAGE_DIAGNOSTICS, 3) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let _ = begin_mechanic_op(
-                                g,
-                                &self.state,
-                                &v,
-                                MechanicOp::ServicePetrolTank,
-                            );
+                            closed |= self.run_op(g, m, &v, MechanicOp::ServicePetrolTank);
                         }
                     }
                     (PAGE_DIAGNOSTICS, 5) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let _ =
-                                begin_mechanic_op(g, &self.state, &v, MechanicOp::MountAllTyres);
+                            closed |= self.run_op(g, m, &v, MechanicOp::MountAllTyres);
                         }
                     }
                     (PAGE_DIAGNOSTICS, 7) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let _ = begin_mechanic_op(g, &self.state, &v, MechanicOp::WashVehicle);
+                            closed |= self.run_op(g, m, &v, MechanicOp::WashVehicle);
                         }
                     }
                     (PAGE_DIAGNOSTICS, 8) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let _ =
-                                begin_mechanic_op(g, &self.state, &v, MechanicOp::FullOverhaul);
+                            closed |= self.run_op(g, m, &v, MechanicOp::FullOverhaul);
                         }
                     }
 
@@ -1705,16 +1725,16 @@ impl MenuHandler for MechanicMenu {
                             } else {
                                 MechanicOp::OpenDoor(DoorSlot::Hood)
                             };
-                            let _ = begin_mechanic_op(g, &self.state, &v, op);
+                            closed |= self.run_op(g, m, &v, op);
                         }
                     }
                     (PAGE_ENGINE, 1) => {
                         if let Some(v) = self.target_vehicle(g) {
                             let d = natives::snapshot_vehicle(g, &v);
                             if !d.door_broken[DoorSlot::Hood.index()] {
-                                let _ = begin_mechanic_op(
+                                closed |= self.run_op(
                                     g,
-                                    &self.state,
+                                    m,
                                     &v,
                                     MechanicOp::DetachDoor(DoorSlot::Hood),
                                 );
@@ -1723,27 +1743,21 @@ impl MenuHandler for MechanicMenu {
                     }
                     (PAGE_ENGINE, 2) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let _ =
-                                begin_mechanic_op(g, &self.state, &v, MechanicOp::ServiceEngine);
+                            closed |= self.run_op(g, m, &v, MechanicOp::ServiceEngine);
                         }
                     }
                     (PAGE_ENGINE, 3) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let _ = begin_mechanic_op(
-                                g,
-                                &self.state,
-                                &v,
-                                MechanicOp::ServicePetrolTank,
-                            );
+                            closed |= self.run_op(g, m, &v, MechanicOp::ServicePetrolTank);
                         }
                     }
                     (PAGE_ENGINE, 4) | (PAGE_CUSTOM, 0) => {
                         if let Some(v) = self.target_vehicle(g) {
                             let cur = v.power_percent().unwrap_or(0.0);
                             let next = (TuneStage::closest_index(cur) + 1) % TUNE_STAGES.len();
-                            let _ = begin_mechanic_op(
+                            closed |= self.run_op(
                                 g,
-                                &self.state,
+                                m,
                                 &v,
                                 MechanicOp::ApplyTuneStage(next as u8),
                             );
@@ -1771,7 +1785,7 @@ impl MenuHandler for MechanicMenu {
                                     } else {
                                         MechanicOp::DetachDoor(slot)
                                     };
-                                    let _ = begin_mechanic_op(g, &self.state, &v, op);
+                                    closed |= self.run_op(g, m, &v, op);
                                 }
                                 PanelRowAction::OpenAllDoors => {
                                     if let Ok(h) = v.handle() {
@@ -1796,7 +1810,7 @@ impl MenuHandler for MechanicMenu {
                                     } else {
                                         MechanicOp::InstallWindow(win)
                                     };
-                                    let _ = begin_mechanic_op(g, &self.state, &v, op);
+                                    closed |= self.run_op(g, m, &v, op);
                                 }
                                 PanelRowAction::RollDownAll => {
                                     if let Ok(h) = v.handle() {
@@ -1827,13 +1841,12 @@ impl MenuHandler for MechanicMenu {
                             } else {
                                 MechanicOp::RemoveTyre(slot)
                             };
-                            let _ = begin_mechanic_op(g, &self.state, &v, op);
+                            closed |= self.run_op(g, m, &v, op);
                         }
                     }
                     (PAGE_WHEELS, 4) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let _ =
-                                begin_mechanic_op(g, &self.state, &v, MechanicOp::MountAllTyres);
+                            closed |= self.run_op(g, m, &v, MechanicOp::MountAllTyres);
                         }
                     }
 
@@ -1842,18 +1855,17 @@ impl MenuHandler for MechanicMenu {
                     (PAGE_CUSTOM, 2) => m.push(self.build_respray_page()),
                     (PAGE_CUSTOM, 3) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let _ = begin_mechanic_op(g, &self.state, &v, MechanicOp::WashVehicle);
+                            closed |= self.run_op(g, m, &v, MechanicOp::WashVehicle);
                         }
                     }
                     (PAGE_CUSTOM, 4) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let _ = begin_mechanic_op(g, &self.state, &v, MechanicOp::RepairBody);
+                            closed |= self.run_op(g, m, &v, MechanicOp::RepairBody);
                         }
                     }
                     (PAGE_CUSTOM, 5) => {
                         if let Some(v) = self.target_vehicle(g) {
-                            let _ =
-                                begin_mechanic_op(g, &self.state, &v, MechanicOp::FullOverhaul);
+                            closed |= self.run_op(g, m, &v, MechanicOp::FullOverhaul);
                         }
                     }
                     (PAGE_CUSTOM_SLOTS, r) => {
@@ -1872,9 +1884,9 @@ impl MenuHandler for MechanicMenu {
                         let picked = self.state.borrow().listed_custom_items.get(r).copied();
                         if let (Some((hash, installed)), Some(v)) = (picked, self.target_vehicle(g))
                         {
-                            let _ = begin_mechanic_op(
+                            closed |= self.run_op(
                                 g,
-                                &self.state,
+                                m,
                                 &v,
                                 MechanicOp::ToggleCustomItem {
                                     hash,
@@ -1886,12 +1898,8 @@ impl MenuHandler for MechanicMenu {
                     (PAGE_RESPRAY, r) => {
                         if r < RESPRAY_PRESETS.len() {
                             if let Some(v) = self.target_vehicle(g) {
-                                let _ = begin_mechanic_op(
-                                    g,
-                                    &self.state,
-                                    &v,
-                                    MechanicOp::ApplyRespray(r as u8),
-                                );
+                                closed |=
+                                    self.run_op(g, m, &v, MechanicOp::ApplyRespray(r as u8));
                             }
                         }
                     }
@@ -1922,6 +1930,8 @@ impl MenuHandler for MechanicMenu {
                             }
                             Some(WorkOrderRowAction::Start(tier)) => {
                                 let _ = start_work_order(g, &self.state, tier);
+                                m.close();
+                                closed = true;
                             }
                             _ => {}
                         }
@@ -1942,7 +1952,9 @@ impl MenuHandler for MechanicMenu {
                     }
                     _ => {}
                 }
-                self.refresh_current_page(g, m);
+                if !closed {
+                    self.refresh_current_page(g, m);
+                }
             }
             _ => {}
         }
@@ -1970,7 +1982,7 @@ fn load_initial_config(m: &mut Mod) -> MechanicConfig {
         paid_parts: m.setting_bool(KEY_PAID_PARTS).unwrap_or(false),
         auto_open_hood: m.setting_bool(KEY_AUTO_OPEN_HOOD).unwrap_or(true),
         drop_removed_panels: m.setting_bool(KEY_DROP_PANELS).unwrap_or(false),
-        play_animations: m.setting_bool(KEY_PLAY_ANIMS).unwrap_or(true),
+        play_animations: m.setting_bool(KEY_PLAY_ANIMS).unwrap_or(false),
     }
     .clamped()
 }
@@ -1983,41 +1995,45 @@ fn register(m: &mut Mod) {
     let cfg = load_initial_config(m);
     let state = Rc::new(RefCell::new(ModState::new(cfg)));
 
-    // Startup heartbeat timer (120 ms) for walk-around prompts, timed animations & Work Orders.
+    // Startup heartbeat timer (350 ms) for walk-around prompts, timed jobs & Work Orders.
     {
         let st_start = state.clone();
         m.on_start(move |g| {
             st_start.borrow_mut().load_career_once(g);
             let st_tick = st_start.clone();
-            let id = g.every(120, move |g2| mechanic_heartbeat(g2, &st_tick));
+            let id = g.every(HEARTBEAT_MS, move |g2| mechanic_heartbeat(g2, &st_tick));
             st_start.borrow_mut().heartbeat = Some(id);
             viper::log!(
-                "interactive-mechanic v{} ready (walk_around={} duration={}ms radius={:.1}m paid={})",
+                "interactive-mechanic v{} ready (walk_around={} duration={}ms radius={:.1}m paid={} wheel_crouch={})",
                 MOD_VERSION,
                 st_start.borrow().cfg.enabled,
                 st_start.borrow().cfg.work_duration_ms,
                 st_start.borrow().cfg.prompt_radius_m,
-                st_start.borrow().cfg.paid_parts
+                st_start.borrow().cfg.paid_parts,
+                st_start.borrow().cfg.play_animations
             );
             Ok(())
         });
     }
 
-    // Clean hot-reload unload: stop animations, remove blips, withdraw prompts, cancel timer.
+    // Clean hot-reload unload: stop tasks, remove blips, withdraw prompts, cancel timer.
     {
         let st_unload = state.clone();
         m.on_unload(move |g| {
-            let mut st = st_unload.borrow_mut();
-            if let Some(id) = st.heartbeat.take() {
-                g.cancel(id);
-            }
-            cancel_active_job(g, &mut st, None);
-            withdraw_all_prompts(g, &mut st);
-            if let Some(wo) = st.work_order.take() {
-                if let Some(b) = wo.blip {
-                    let _ = g.remove_blip(b);
+            {
+                let mut st = st_unload.borrow_mut();
+                if let Some(id) = st.heartbeat.take() {
+                    g.cancel(id);
+                }
+                cancel_active_job(g, &mut st, None);
+                withdraw_all_prompts(g, &mut st);
+                if let Some(wo) = st.work_order.take() {
+                    if let Some(b) = wo.blip {
+                        let _ = g.remove_blip(b);
+                    }
                 }
             }
+            natives::clear_mechanic_tasks(g);
             viper::log!("interactive-mechanic: unloaded cleanly");
             Ok(())
         });
@@ -2028,11 +2044,12 @@ fn register(m: &mut Mod) {
         state: state.clone(),
     });
 
-    // Walk-around primary context prompt: `[E]` / `(X)/(Square)`.
+    // Single non-conflicting walk-around context prompt: `[E]` / `D-Pad Right`
+    // (never touches X/Square Jump/Reload or LB/L1 Weapon Wheel).
     {
         let st_p = state.clone();
         m.button_prompt(
-            ButtonPrompt::new(PROMPT_PRIMARY, PadButton::X, Key::E).priority(55),
+            ButtonPrompt::new(PROMPT_PRIMARY, PadButton::Right, Key::E).priority(45),
             move |g| {
                 let picked = st_p
                     .borrow()
@@ -2041,28 +2058,7 @@ fn register(m: &mut Mod) {
                     .map(|p| (p.veh, p.prompts.primary_op));
                 if let Some((veh_h, op)) = picked {
                     if let Some(veh) = g.vehicle_from_handle(veh_h) {
-                        begin_mechanic_op(g, &st_p, &veh, op)?;
-                    }
-                }
-                Ok(())
-            },
-        );
-    }
-
-    // Walk-around secondary context prompt: `[G]` / `(LB)/(L1)`.
-    {
-        let st_s = state.clone();
-        m.button_prompt(
-            ButtonPrompt::new(PROMPT_SECONDARY, PadButton::Lb, Key::G).priority(52),
-            move |g| {
-                let picked = st_s
-                    .borrow()
-                    .proximity
-                    .as_ref()
-                    .and_then(|p| p.prompts.secondary_op.map(|op| (p.veh, op)));
-                if let Some((veh_h, op)) = picked {
-                    if let Some(veh) = g.vehicle_from_handle(veh_h) {
-                        begin_mechanic_op(g, &st_s, &veh, op)?;
+                        let _ = begin_mechanic_op(g, &st_p, &veh, op)?;
                     }
                 }
                 Ok(())
@@ -2097,7 +2093,7 @@ fn register(m: &mut Mod) {
             let Some(v) = find_target_vehicle(g, rad + 4.5) else {
                 return g.notify("Interactive Mechanic: No vehicle nearby to inspect.");
             };
-            let name = vehicle_display_name(g, &v);
+            let name = vehicle_display_name(g, &st_i, &v);
             let d = natives::snapshot_vehicle(g, &v);
             g.notify(&format!(
                 "{name}: {}% Overall | Eng {}% | Body {}% | Missing Panels: {} | Flat Tires: {} | Dirt: {}%",
@@ -2108,6 +2104,19 @@ fn register(m: &mut Mod) {
                 d.burst_tyre_count(),
                 d.dirt_pct()
             ))
+        });
+    }
+
+    {
+        let st_u = state.clone();
+        m.action("clear_mechanic_tasks", Key::None, move |g| {
+            {
+                let mut st = st_u.borrow_mut();
+                cancel_active_job(g, &mut st, None);
+                withdraw_all_prompts(g, &mut st);
+            }
+            natives::clear_mechanic_tasks(g);
+            g.notify("Interactive Mechanic: Active job cleared & ped tasks reset.")
         });
     }
 
@@ -2148,7 +2157,7 @@ fn register(m: &mut Mod) {
                 let Some(v) = find_target_vehicle(g, rad + 4.5) else {
                     return Ok(Args(vec![Value::Str(String::from("No vehicle nearby"))]));
                 };
-                let name = vehicle_display_name(g, &v);
+                let name = vehicle_display_name(g, &st_cmd, &v);
                 let d = natives::snapshot_vehicle(g, &v);
                 let msg = format!(
                     "{name}: overall={}% eng={}% body={}% petrol={}% dirt={}% broken_doors={} flat_tyres={} broken_windows={}",
@@ -2187,6 +2196,25 @@ fn register(m: &mut Mod) {
             },
         );
     }
+
+    {
+        let st_cmd = state.clone();
+        m.command(
+            "mechanic_unstuck",
+            "Cancel active mechanic job, withdraw prompts, and clear ped tasks",
+            move |g, _args| {
+                {
+                    let mut st = st_cmd.borrow_mut();
+                    cancel_active_job(g, &mut st, None);
+                    withdraw_all_prompts(g, &mut st);
+                }
+                natives::clear_mechanic_tasks(g);
+                let msg = String::from("Interactive Mechanic: cleared active job, prompts & tasks");
+                let _ = g.notify(&msg);
+                Ok(Args(vec![Value::Str(msg)]))
+            },
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2202,7 +2230,7 @@ mod tests {
         assert!(!c.paid_parts);
         assert!(c.auto_open_hood);
         assert!(!c.drop_removed_panels);
-        assert!(c.play_animations);
+        assert!(!c.play_animations);
     }
 
     #[test]

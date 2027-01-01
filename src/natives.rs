@@ -77,36 +77,13 @@ const NATIVE_CLEAR_IMMOBILISER_A: u64 = 0xE0EF_4FFB_6A7C_23C7;
 /// `(Handle veh, bool) -> void`: clears immobiliser bit 12 when `false`.
 const NATIVE_CLEAR_IMMOBILISER_B: u64 = 0xEF71_85CF_3B34_C7C6;
 
-/// `(Handle ped, u32 scenarioHash, i32 timeToLeaveMs, bool playIntroClip, u32, f32 heading, bool)`
-/// Verified in VIper Trainer (`char_extras.rs`).
-const NATIVE_TASK_START_SCENARIO_IN_PLACE_HASH: u64 = 0xEDD6_EAB0_ADB4_ABC9;
-/// `(Handle ped, bool, bool)` — Verified in VIper Trainer (`char_extras.rs`).
-const NATIVE_CLEAR_PED_TASKS_IMMEDIATELY: u64 = 0x834C_DF67_555C_B075;
+/// `(Handle ped, i32 ms)` — Verified GTA VI `TASK_CROUCH` (`CTaskCrouch`, posture mode 1 -> 0).
+const NATIVE_TASK_CROUCH: u64 = 0x6794_53DC_5EB4_A040;
+/// `(Handle ped, bool)` — Verified GTA VI `TASK::CLEAR_PED_TASKS` (clears primary + secondary tasks).
+const NATIVE_CLEAR_PED_TASKS: u64 = 0xE950_0D32_1E10_C3ED;
 
-// =================================================================================================
-// Verified GTA VI 1.0.2.1 Mechanic Scenario Hashes (from GTA VI Scenario Catalog)
-// =================================================================================================
-
-/// `Vehicle: Interact Car Inspectengine`
-pub const SCENARIO_INSPECT_ENGINE: u32 = 0x1AAD_BD34;
-/// `Kneel: Weld Ground`
-pub const SCENARIO_WELD_PANEL: u32 = 0xF496_7BF8;
-/// `Vehicle: Exterior Car Clean Rims`
-pub const SCENARIO_TIRE_WORK: u32 = 0x26DF_0A58;
-/// `Vehicle: Exterior Car Buff Hood Withrag`
-pub const SCENARIO_WASH_BUFF: u32 = 0x9B61_598C;
-/// `Squat: Browse Toolbox`
-pub const SCENARIO_TOOLBOX_TUNE: u32 = 0x14EF_9BBA;
-
-pub fn scenario_hash_for(kind: WorkAnimKind) -> Option<u32> {
-    match kind {
-        WorkAnimKind::QuickToggle => None,
-        WorkAnimKind::InspectEngine => Some(SCENARIO_INSPECT_ENGINE),
-        WorkAnimKind::WeldPanel => Some(SCENARIO_WELD_PANEL),
-        WorkAnimKind::TireWork => Some(SCENARIO_TIRE_WORK),
-        WorkAnimKind::WashBuff => Some(SCENARIO_WASH_BUFF),
-        WorkAnimKind::ToolboxTune => Some(SCENARIO_TOOLBOX_TUNE),
-    }
+pub fn should_crouch_for(kind: WorkAnimKind) -> bool {
+    matches!(kind, WorkAnimKind::TireWork)
 }
 
 pub fn door_to_sdk(slot: DoorSlot) -> Door {
@@ -433,38 +410,29 @@ pub fn apply_surgical_restore(g: &Game<'_>, veh: &Vehicle<'_>, plan: &SurgicalRe
 }
 
 // =================================================================================================
-// Mechanic Animations & Audio Feedback
+// Non-Locking Crouch Posture & Audio Feedback
 // =================================================================================================
 
-pub fn start_mechanic_scenario(g: &Game<'_>, scenario_hash: u32) {
+/// Gently crouches the player ped for a strictly bounded duration (`500..=3500 ms`).
+/// Never uses infinite (`-1`) or vehicle-attached scenarios that lock PC/gamepad controls.
+pub fn start_bounded_crouch(g: &Game<'_>, duration_ms: i32) {
     let Ok(me) = g.player() else { return };
     let Ok(ped) = me.entity().handle() else { return };
-    let hdg = me.heading().unwrap_or(0.0);
-    unsafe {
-        let mut clr = Args::new();
-        clr.handle(ped).bool(false).bool(false);
-        let _ = g.call_by_hash(NATIVE_CLEAR_PED_TASKS_IMMEDIATELY, &clr, 0);
-
-        let mut a = Args::new();
-        a.handle(ped)
-            .u32(scenario_hash)
-            .i32(-1)
-            .bool(true)
-            .u32(0)
-            .f32(hdg)
-            .bool(false);
-        let _ = g.call_by_hash(NATIVE_TASK_START_SCENARIO_IN_PLACE_HASH, &a, 0);
-    }
+    let clamped = duration_ms.clamp(500, 3_500);
+    let mut a = Args::new();
+    a.handle(ped).i32(clamped);
+    // SAFETY: TASK::TASK_CROUCH(Handle ped, i32 ms) -> void
+    let _ = unsafe { g.call_by_hash(NATIVE_TASK_CROUCH, &a, 0) };
 }
 
-pub fn stop_mechanic_scenario(g: &Game<'_>) {
+/// Releases any active mechanic task cleanly so PC & gamepad locomotion is 100% unblocked.
+pub fn clear_mechanic_tasks(g: &Game<'_>) {
     let Ok(me) = g.player() else { return };
     if let Ok(ped) = me.entity().handle() {
-        unsafe {
-            let mut clr = Args::new();
-            clr.handle(ped).bool(false).bool(false);
-            let _ = g.call_by_hash(NATIVE_CLEAR_PED_TASKS_IMMEDIATELY, &clr, 0);
-        }
+        let mut a = Args::new();
+        a.handle(ped).bool(true);
+        // SAFETY: TASK::CLEAR_PED_TASKS(Handle ped, bool) -> void
+        let _ = unsafe { g.call_by_hash(NATIVE_CLEAR_PED_TASKS, &a, 0) };
     }
     let _ = me.clear_tasks();
 }

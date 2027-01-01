@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.1.0-beta.2
+
+- **CRITICAL FIX — Eliminated PC & Gamepad Control Lockout**:
+  - Removed infinite (`-1`) `TASK_START_SCENARIO_IN_PLACE_HASH` calls with attached `Vehicle:` scenarios (`0x1AADBD34`, `0x26DF0A58`, `0x9B61598C`) and `Ped::face(...)` which could lock player movement and combat controls on both PC and gamepad.
+  - Replaced scenario playback with an optional (default OFF) strictly bounded `TASK_CROUCH` (`0x679453DC5EB4A040`, capped `<= 3500 ms`) on low tire work, cleaned up via `TASK::CLEAR_PED_TASKS(ped, true)` + `Ped::clear_tasks()`.
+  - Auto-close the Mod Menu (`menu.close()`) whenever starting a timed repair/install action so VIper's menu input blocker releases PC & gamepad controls immediately while the progress bar runs.
+  - Removed heavy 650 ms `MenuHandler::tick` row rebuilds and cached vehicle display names by model hash so opening and navigating the menu never stalls the home thread.
+  - Replaced `PadButton::X` (`X`/`Square`) & `PadButton::Lb` (`LB`/`L1`) walk-around prompts with a single non-conflicting context prompt (`Key::E` / `PadButton::Right` D-Pad Right, priority `45`) that automatically pauses whenever any menu is open and runs on a lightweight 350 ms heartbeat.
+  - Added a built-in **Cancel Job / Clear Ped Tasks (Unstuck)** menu action, unbound hotkey (`clear_mechanic_tasks`), and console command (`mechanic_unstuck`).
+
 ## v0.1.0-beta
 
 - **Initial beta release** of **Interactive Mechanic** (`viper_interactive_mechanic.dll`) for GTA VI `1.0.2.1` (VIper ABI v2).

@@ -41,9 +41,15 @@ impl Default for MechanicConfig {
             paid_parts: false,
             auto_open_hood: true,
             drop_removed_panels: false,
-            play_animations: true,
+            play_animations: false,
         }
     }
+}
+
+/// Strictly bounded crouch duration in ms (NEVER `-1`, always `500..=3500`) so a crouch posture
+/// can never get stuck indefinitely.
+pub fn bounded_crouch_ms(work_duration_ms: u32) -> i32 {
+    work_duration_ms.clamp(500, 3_500) as i32
 }
 
 impl MechanicConfig {
@@ -1557,5 +1563,13 @@ mod tests {
         beat.tyre_burst[WheelSlot::FrontLeft.index()] = true;
         beat.dirt = 1.0;
         assert!(beat.overall_condition_pct() < 30);
+    }
+
+    #[test]
+    fn crouch_duration_is_always_strictly_bounded_and_positive() {
+        assert_eq!(bounded_crouch_ms(0), 500);
+        assert_eq!(bounded_crouch_ms(2_500), 2_500);
+        assert_eq!(bounded_crouch_ms(10_000), 3_500);
+        assert!(bounded_crouch_ms(u32::MAX) > 0);
     }
 }

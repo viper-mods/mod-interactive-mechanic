@@ -162,8 +162,8 @@
 
     <div class="row">
       <div>
-        <div class="label">Enable Mechanic Walk-Around Prompts</div>
-        <div class="desc">Shows live context prompts (<code>[E]</code>/<code>(X)</code> &amp; <code>[G]</code>/<code>(LB)</code>) as you walk around any vehicle's engine, doors, hood, trunk, or tires.</div>
+        <div class="label">Enable Mechanic Walk-Around Prompt</div>
+        <div class="desc">Shows a live context prompt (<code>[E]</code> / <code>D-Pad Right</code>) as you walk around any vehicle's engine, doors, hood, trunk, or tires. Never blocks movement or gamepad controls.</div>
       </div>
       <label class="switch">
         <input type="checkbox" id="enabled" checked />
@@ -232,11 +232,11 @@
 
     <div class="row">
       <div>
-        <div class="label">Play GTA VI Mechanic Animations</div>
-        <div class="desc">Plays matched GTA VI scenarios (inspect engine, weld, angle grinder, clean rims, buff rag, toolbox) while working on parts.</div>
+        <div class="label">Crouch During Wheel &amp; Tire Work</div>
+        <div class="desc">Optional (OFF by default for 100% unrestricted movement): gently crouches your character while unbolting or mounting tires using bounded <code>TASK_CROUCH</code>.</div>
       </div>
       <label class="switch">
-        <input type="checkbox" id="play_animations" checked />
+        <input type="checkbox" id="play_animations" />
         <span class="slider"></span>
       </label>
     </div>
@@ -245,8 +245,8 @@
   <div class="card">
     <p class="note">
       <strong>Controls:</strong> Open the <strong>Interactive Mechanic</strong> menu with the key assigned in VIper's
-      <strong>Key Bindings</strong> tab (or <code>L3 + R3</code> on controller). Walk up to any part of a car on foot
-      and press <code>E</code> / <code>(X)</code> or <code>G</code> / <code>(LB)</code> to take parts off or bolt new ones on!
+      <strong>Key Bindings</strong> tab (or your controller menu chord). Walk up to any part of a car on foot
+      and press <code>E</code> / <code>D-Pad Right</code> to take parts off or bolt new ones on!
     </p>
   </div>
 
@@ -259,7 +259,7 @@
     ["paid_parts", false],
     ["auto_open_hood", true],
     ["drop_removed_panels", false],
-    ["play_animations", true],
+    ["play_animations", false],
   ];
   let cachedConfig = {};
   const statusEl = document.getElementById("status");
