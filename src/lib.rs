@@ -1,4 +1,4 @@
-//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.0-beta.5):
+//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.0-beta.8):
 //! Hands-on FiveM-inspired vehicle mechanic mod for GTA VI `1.0.2.1`.
 //!
 //! Park any vehicle (right outside any of Leonida's 32 Pay 'n' Spray & Auto Shops or anywhere),
@@ -36,7 +36,7 @@ use viper::{
 
 use crate::core_logic::{
     active_garage, bounded_crouch_ms, carry_part_label, carry_spec_for_op,
-    evaluate_vehicle_mechanic_gate, format_distance_m, format_progress_bar,
+    evaluate_vehicle_mechanic_gate, format_distance_m, EdgeLatch, MenuEdge, MenuWatch, format_progress_bar,
     garages_sorted_by_distance, group_custom_slots, is_standing_at_front_hood, nearest_garage,
     prompts_for_zone, resolve_closest_zone, should_clear_tasks_on_cancel,
     vehicle_ready_for_mechanic, CareerStats, CarryPropSpec, DetachedParts, DoorSlot, DutyGate,
@@ -259,6 +259,12 @@ struct ModState {
     last_menu_close_ms: u64,
     /// Last seen player position to detect teleports (> 35m jump) and auto-drop carried props cleanly.
     last_player_pos: Option<Pt3>,
+    /// ANY VIper menu (this mod's or another mod's, e.g. the Trainer) open/closed across heartbeats:
+    /// the mod stays fully passive while one is up and for `ANY_MENU_SETTLE_MS` after it closes.
+    menu_watch: MenuWatch,
+    /// Transition-only diagnostics (VIper log) for occupancy and our world prompt.
+    diag_in_vehicle: EdgeLatch,
+    diag_prompt: EdgeLatch,
     /// Dynamic row maps for menu dispatch.
     main_actions: Vec<MainRowAction>,
     bone_picker_actions: Vec<BonePickerAction>,
@@ -302,6 +308,9 @@ impl ModState {
             active_picker_zone: None,
             last_menu_close_ms: 0,
             last_player_pos: None,
+            menu_watch: MenuWatch::default(),
+            diag_in_vehicle: EdgeLatch::default(),
+            diag_prompt: EdgeLatch::default(),
             main_actions: Vec::new(),
             bone_picker_actions: Vec::new(),
             panel_actions: Vec::new(),
@@ -1506,6 +1515,23 @@ fn check_work_order_completion(g: &Game<'_>, state: &Rc<RefCell<ModState>>) {
 // =================================================================================================
 
 fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flow> {
+    let flow = mechanic_heartbeat_inner(g, state);
+    // Transition-only diagnostic: is our single `[E]` / `D-Pad Right` world prompt up?
+    let mut st = state.borrow_mut();
+    let shown = st.proximity.is_some() || st.carry_prompt_action.is_some();
+    if let Some(now_shown) = st.diag_prompt.observe(shown) {
+        viper::log!(
+            "interactive-mechanic: world prompt {} (on_duty={} carrying={} job={})",
+            if now_shown { "shown" } else { "withdrawn" },
+            st.on_duty,
+            st.carried.is_some(),
+            st.active_job.is_some()
+        );
+    }
+    flow
+}
+
+fn mechanic_heartbeat_inner(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flow> {
     {
         let mut st = state.borrow_mut();
         st.load_career_once(g);
@@ -1519,6 +1545,35 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         return Ok(Flow::Continue);
     };
     let player_pos = to_pt3(p_vec);
+
+    // 0a. ANY VIper menu (ours or another mod's — e.g. Trainer > Vehicles > Spawn) open/close
+    // edges. While one is up and for `ANY_MENU_SETTLE_MS` after it closes, the mod is fully
+    // passive: no prompt, no vehicle natives, and the new-vehicle settle timer restarts, so a car
+    // spawned (and the player warped into it) from a menu is never touched mid-spawn and our
+    // prompt never competes with the menu host while it hands the controls back to the game.
+    let menu_blocking = viper::host::any_menu_blocking();
+    let menu_scan_ok = {
+        let mut st = state.borrow_mut();
+        match st.menu_watch.observe(menu_blocking, now) {
+            Some(MenuEdge::Opened) => {
+                viper::log!("interactive-mechanic: a VIper menu opened — mechanic passive");
+                if st.proximity.is_some() {
+                    withdraw_all_prompts(g, &mut st);
+                }
+            }
+            Some(MenuEdge::Closed) => {
+                viper::log!(
+                    "interactive-mechanic: VIper menus closed — staying passive {} ms (in_vehicle={})",
+                    crate::core_logic::ANY_MENU_SETTLE_MS,
+                    me.vehicle().ok().flatten().is_some()
+                );
+                st.seen_vehicle = None;
+                st.hood_notified_veh = None;
+            }
+            None => {}
+        }
+        st.menu_watch.world_scan_allowed(now)
+    };
 
     // 0. Keep single nearest-garage blip updated lazily (ZERO vehicle natives or control touches).
     refresh_nearest_garage_blip(g, state, player_pos, now);
@@ -1553,6 +1608,14 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         let mut auto_off = false;
         {
             let mut st = state.borrow_mut();
+            if st.diag_in_vehicle.observe(in_car) == Some(true) {
+                viper::log!(
+                    "interactive-mechanic: player in vehicle — mechanic passive (carrying={} job={} prompt={})",
+                    st.carried.is_some(),
+                    st.active_job.is_some(),
+                    st.proximity.is_some()
+                );
+            }
             if in_car {
                 st.last_in_vehicle_ms = now;
             }
@@ -1579,6 +1642,10 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
             let _ = g.notify("Interactive Mechanic: Left garage — clocked OFF DUTY.");
         }
         return Ok(Flow::Continue);
+    }
+
+    if state.borrow_mut().diag_in_vehicle.observe(false) == Some(false) {
+        viper::log!("interactive-mechanic: player on foot");
     }
 
     // 1b. Teleport watchdog: if the player jumped > 35m in one heartbeat (e.g. Trainer teleport),
@@ -1690,7 +1757,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
     // Streams & attaches the collision-free 3D prop and shows single `[E]` / `D-Pad Right` Fit / Drop prompt.
     let has_carried = state.borrow().carried.is_some();
     if has_carried {
-        let menu_open = viper::host::any_menu_blocking();
+        let menu_open = !menu_scan_ok;
         let (target_veh_h, target_zone, fit_op, is_scrap, label, anim_dc, anim_started, play_anims, radius) = {
             let mut st = state.borrow_mut();
             let anim_dc = st.carry_anim_dict_clip;
@@ -1835,13 +1902,14 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
 
     if !enabled
         || busy
-        || viper::host::any_menu_blocking()
+        || !menu_scan_ok
         || now.saturating_sub(state.borrow().last_menu_close_ms) < MENU_REOPEN_COOLDOWN_MS
         || (!on_duty && !hood_auto_mode)
         || (garage_only && active_garage(player_pos).is_none())
     {
         let mut st = state.borrow_mut();
-        if !on_duty && !hood_auto_mode {
+        if (!on_duty && !hood_auto_mode) || !menu_scan_ok {
+            // Restart the 1.0 s new-vehicle settle once menus are gone (Trainer spawns!).
             st.seen_vehicle = None;
         }
         if st.proximity.is_some() {
@@ -2015,14 +2083,22 @@ impl MechanicMenu {
                 return false;
             }
             if start_carrying_part(g, &self.state, veh, op, false).is_ok() {
-                self.state.borrow_mut().last_menu_close_ms = g.now_ms();
+                {
+                let mut st = self.state.borrow_mut();
+                st.last_menu_close_ms = g.now_ms();
+                st.menu_watch.note_closed(g.now_ms());
+            }
                 m.close();
                 return true;
             }
         }
 
         if matches!(begin_mechanic_op(g, &self.state, veh, op), Ok(true)) {
-            self.state.borrow_mut().last_menu_close_ms = g.now_ms();
+            {
+                let mut st = self.state.borrow_mut();
+                st.last_menu_close_ms = g.now_ms();
+                st.menu_watch.note_closed(g.now_ms());
+            }
             m.close();
             true
         } else {
@@ -3743,7 +3819,9 @@ impl MenuHandler for MechanicMenu {
                     _ => {}
                 }
                 if closed {
-                    self.state.borrow_mut().last_menu_close_ms = g.now_ms();
+                    let mut st = self.state.borrow_mut();
+                    st.last_menu_close_ms = g.now_ms();
+                    st.menu_watch.note_closed(g.now_ms());
                 } else {
                     self.refresh_current_page(g, m);
                 }
@@ -3751,6 +3829,7 @@ impl MenuHandler for MechanicMenu {
             Event::Closed => {
                 let mut st = self.state.borrow_mut();
                 st.last_menu_close_ms = g.now_ms();
+                st.menu_watch.note_closed(g.now_ms());
                 st.open_to_bone = None;
                 withdraw_all_prompts(g, &mut st);
             }

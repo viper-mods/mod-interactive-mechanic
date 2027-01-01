@@ -348,6 +348,79 @@ pub fn should_clear_tasks_on_cancel(playing_anim: bool, player_in_vehicle: bool)
     playing_anim && !player_in_vehicle
 }
 
+/// Quiet window (ms) after ANY VIper menu (this mod's OR another mod's, e.g. the Trainer's
+/// Vehicles page) stops blocking input, during which Interactive Mechanic offers no prompt and
+/// touches no vehicle. A Trainer "Spawn vehicle" is chosen from a menu: the new car appears and the
+/// player is warped into it right as that menu closes, while the menu host still holds the game's
+/// controls until every menu key/button is released. Staying fully passive through that window
+/// means this mod can never be part of the spawn/warp or of the host's release of the controls.
+pub const ANY_MENU_SETTLE_MS: u64 = 1_500;
+
+/// Edge of the shared "some VIper menu is blocking input" state seen by [`MenuWatch::observe`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuEdge {
+    Opened,
+    Closed,
+}
+
+/// Tracks whether ANY VIper menu (from any mod) is up, across heartbeats, so the mod can stay
+/// passive while one is open and for [`ANY_MENU_SETTLE_MS`] after the last one closes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MenuWatch {
+    pub open: bool,
+    /// `now_ms` of the last observed open -> closed edge (0 = never closed yet).
+    pub last_close_ms: u64,
+}
+
+impl MenuWatch {
+    /// Feeds the current `any_menu_blocking()` reading; returns the edge when it changed.
+    pub fn observe(&mut self, open: bool, now_ms: u64) -> Option<MenuEdge> {
+        if open == self.open {
+            return None;
+        }
+        self.open = open;
+        if open {
+            Some(MenuEdge::Opened)
+        } else {
+            self.last_close_ms = now_ms.max(1);
+            Some(MenuEdge::Closed)
+        }
+    }
+
+    /// Marks a close this mod caused itself (e.g. `m.close()` from a menu action), so the quiet
+    /// window also starts when the heartbeat never saw the menu as open.
+    pub fn note_closed(&mut self, now_ms: u64) {
+        self.open = false;
+        self.last_close_ms = self.last_close_ms.max(now_ms.max(1));
+    }
+
+    /// `true` once no menu is up and the quiet window after the last close has passed.
+    pub fn world_scan_allowed(&self, now_ms: u64) -> bool {
+        if self.open {
+            return false;
+        }
+        self.last_close_ms == 0 || now_ms.saturating_sub(self.last_close_ms) >= ANY_MENU_SETTLE_MS
+    }
+}
+
+/// Remembers the last value of a boolean signal and reports only its changes (for compact,
+/// transition-only diagnostics in the VIper log instead of per-heartbeat spam).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EdgeLatch {
+    last: Option<bool>,
+}
+
+impl EdgeLatch {
+    /// Returns `Some(value)` on the first observation and whenever `value` changes.
+    pub fn observe(&mut self, value: bool) -> Option<bool> {
+        if self.last == Some(value) {
+            return None;
+        }
+        self.last = Some(value);
+        Some(value)
+    }
+}
+
 /// Pure safety gate ensuring mid-spawn, moving, or just-exited vehicles are NEVER touched by
 /// background native snapshots or button prompts.
 pub fn vehicle_ready_for_mechanic(
@@ -2345,5 +2418,65 @@ mod tests {
             assert!(!op.done_label().is_empty());
             assert!(!carry_part_label(op).is_empty());
         }
+    }
+
+    #[test]
+    fn menu_watch_blocks_while_open_and_for_settle_window_after_any_menu_closes() {
+        let mut w = MenuWatch::default();
+        // Fresh load: no menu ever seen -> scanning allowed.
+        assert!(w.world_scan_allowed(10_000));
+        assert_eq!(w.observe(false, 10_000), None);
+
+        // Trainer menu opens -> fully passive.
+        assert_eq!(w.observe(true, 11_000), Some(MenuEdge::Opened));
+        assert!(!w.world_scan_allowed(11_000));
+        assert_eq!(w.observe(true, 11_350), None);
+        assert!(!w.world_scan_allowed(20_000));
+
+        // Menu closes (vehicle spawned + player warped right now) -> still passive for the window.
+        assert_eq!(w.observe(false, 21_000), Some(MenuEdge::Closed));
+        assert_eq!(w.last_close_ms, 21_000);
+        assert!(!w.world_scan_allowed(21_000));
+        assert!(!w.world_scan_allowed(21_000 + ANY_MENU_SETTLE_MS - 1));
+        assert!(w.world_scan_allowed(21_000 + ANY_MENU_SETTLE_MS));
+
+        // Re-opening restarts the passive state immediately.
+        assert_eq!(w.observe(true, 30_000), Some(MenuEdge::Opened));
+        assert!(!w.world_scan_allowed(40_000));
+    }
+
+    #[test]
+    fn menu_watch_close_at_time_zero_still_starts_window() {
+        let mut w = MenuWatch::default();
+        assert_eq!(w.observe(true, 0), Some(MenuEdge::Opened));
+        assert_eq!(w.observe(false, 0), Some(MenuEdge::Closed));
+        assert_eq!(w.last_close_ms, 1);
+        assert!(!w.world_scan_allowed(500));
+        assert!(w.world_scan_allowed(1 + ANY_MENU_SETTLE_MS));
+    }
+
+    #[test]
+    fn menu_watch_note_closed_covers_closes_the_heartbeat_never_saw() {
+        let mut w = MenuWatch::default();
+        w.note_closed(5_000);
+        assert!(!w.open);
+        assert!(!w.world_scan_allowed(5_100));
+        assert!(w.world_scan_allowed(5_000 + ANY_MENU_SETTLE_MS));
+        // A later heartbeat reading "closed" is not a new edge and keeps the same window.
+        assert_eq!(w.observe(false, 5_200), None);
+        assert_eq!(w.last_close_ms, 5_000);
+        // note_closed never moves the window backwards.
+        w.note_closed(4_000);
+        assert_eq!(w.last_close_ms, 5_000);
+    }
+
+    #[test]
+    fn edge_latch_reports_first_value_and_changes_only() {
+        let mut l = EdgeLatch::default();
+        assert_eq!(l.observe(false), Some(false));
+        assert_eq!(l.observe(false), None);
+        assert_eq!(l.observe(true), Some(true));
+        assert_eq!(l.observe(true), None);
+        assert_eq!(l.observe(false), Some(false));
     }
 }
