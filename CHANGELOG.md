@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.1-beta.3
+
+- Check for a matching resident door, panel or tire after 350 ms while keeping the full streaming window if none is available.
+- Give new parts a frame to settle, use radians and the full collision-off call, then verify up to three attachment attempts. Log each outcome once.
+- Keep the same part on failed attachment and follow the upper spine on game ticks. Drop, fit, vehicle entry, death, teleport and unload stop the carry.
+
 ## v0.1.1-beta.2
 
 - Carry props now check the streaming request, model store and live drawables. A resident matching panel, door or tire variant can stand in after a timeout. Fitting remains available if no mesh loads.

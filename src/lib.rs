@@ -1,4 +1,4 @@
-//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.1-beta.2):
+//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.1-beta.3):
 //! Hands-on FiveM-inspired vehicle mechanic mod for GTA VI `1.0.2.1`.
 //!
 //! Park any vehicle (right outside any of Leonida's 32 Pay 'n' Spray & Auto Shops or anywhere),
@@ -143,6 +143,8 @@ struct ProximityTarget {
 
 /// Active physical car part being carried in the player's hands (FiveM `jim-mechanic` style).
 struct CarriedPart {
+    carrier: ScriptHandle,
+    last_pos: Vec3,
     target_veh: ScriptHandle,
     target_zone: VehiclePartZone,
     /// `Some(op)` = can be fitted/bolted onto `target_veh` when walking up to `target_zone`.
@@ -238,6 +240,7 @@ struct ModState {
     career: CareerStats,
     career_loaded: bool,
     heartbeat: Option<TaskId>,
+    carry_tick: Option<TaskId>,
     active_job: Option<ActiveJob>,
     proximity: Option<ProximityTarget>,
     work_order: Option<ActiveWorkOrder>,
@@ -293,6 +296,7 @@ impl ModState {
             career: CareerStats::default(),
             career_loaded: false,
             heartbeat: None,
+            carry_tick: None,
             active_job: None,
             proximity: None,
             work_order: None,
@@ -487,6 +491,34 @@ fn clear_carried_part(g: &Game<'_>, st: &mut ModState, reason: &str, notice: Opt
     }
 }
 
+// The SDK schedules every(0) on the next available game hook. Keep model
+// polling, target searches, animation and UI updates on the slow heartbeat.
+fn carry_frame(g: &Game<'_>, st: &mut ModState) {
+    let Some(c) = st.carried.as_mut() else { return };
+    let Ok(me) = g.player() else {
+        clear_carried_part(g, st, "player unavailable", None);
+        return;
+    };
+    let reason = if !me.is_alive() {
+        "death"
+    } else if !matches!(me.vehicle(), Ok(None)) {
+        "vehicle entry"
+    } else if me.entity().handle().ok() != Some(c.carrier) {
+        "player changed"
+    } else {
+        let Ok(pos) = me.position() else { return };
+        if pos.distance(c.last_pos) <= 35.0 {
+            c.last_pos = pos;
+            if let Ok(heading) = me.heading() {
+                c.visual.frame(g, c.carrier, pos, heading);
+            }
+            return;
+        }
+        "teleport"
+    };
+    clear_carried_part(g, st, reason, None);
+}
+
 /// Puts a real 3D GTA VI car-part prop into the player's hands so they walk up to the matching
 /// vehicle bone and press `[E] / D-Pad Right` to bolt it on (or carry a removed part away).
 fn start_carrying_part(
@@ -526,7 +558,10 @@ fn start_carrying_part(
         withdraw_all_prompts(g, &mut st);
     }
 
+    let me = g.player()?;
     let mut carried = CarriedPart {
+        carrier: me.entity().handle()?,
+        last_pos: me.position()?,
         target_veh: veh_h,
         target_zone,
         fit_op,
@@ -537,7 +572,7 @@ fn start_carrying_part(
         subtitle: None,
     };
 
-    carried.visual.tick(g, now);
+    carried.visual.stream(g, now);
     if play_anims {
         if let Some((dh, ch)) = anim_dc {
             if natives::try_play_carry_anim(g, dh, ch) {
@@ -1717,7 +1752,7 @@ fn mechanic_heartbeat_inner(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Resu
             let play_anims = st.cfg.play_animations;
             let radius = st.cfg.prompt_radius_m;
             if let Some(c) = st.carried.as_mut() {
-                c.visual.tick(g, now);
+                c.visual.stream(g, now);
                 (
                     c.target_veh,
                     c.target_zone,
@@ -3837,6 +3872,12 @@ fn register(m: &mut Mod) {
             let st_tick = st_start.clone();
             let id = g.every(HEARTBEAT_MS, move |g2| mechanic_heartbeat(g2, &st_tick));
             st_start.borrow_mut().heartbeat = Some(id);
+            let st_frame = st_start.clone();
+            let tick = g.every(0, move |g| {
+                carry_frame(g, &mut st_frame.borrow_mut());
+                Ok(Flow::Continue)
+            });
+            st_start.borrow_mut().carry_tick = Some(tick);
             viper::log!(
                 "interactive-mechanic v{} ready (carry_props={} hood_auto_mode={} garage_only={} garages={} duration={}ms radius={:.1}m paid={})",
                 MOD_VERSION,
@@ -3862,6 +3903,9 @@ fn register(m: &mut Mod) {
                 st.on_duty = false;
                 st.seen_vehicle = None;
                 if let Some(id) = st.heartbeat.take() {
+                    g.cancel(id);
+                }
+                if let Some(id) = st.carry_tick.take() {
                     g.cancel(id);
                 }
                 clear_carried_part(g, &mut st, "unload", None);

@@ -110,7 +110,7 @@ const NATIVE_IS_ENTITY_VISIBLE: u64 = 0x805B_FB35_0036_9134;
 const NATIVE_ATTACH_ENTITY_TO_ENTITY: u64 = 0x54F8_6920_9464_42C7; // RVA 0x03C05B90 (14-slot verified layout)
 const NATIVE_DETACH_ENTITY: u64 = 0x4071_352C_9B32_1629; // RVA 0x03C071E0
 const NATIVE_SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6; // RVA 0x03C134D0
-const NATIVE_SET_ENTITY_COMPLETELY_DISABLE_COLLISION: u64 = 0xB7EC_78A5_1FA7_F137; // RVA 0x03C13540
+const NATIVE_GET_ENTITY_ATTACHED_TO: u64 = 0x75A9_9B7E_A928_EC77;
 const NATIVE_SET_ENTITY_NO_COLLISION_ENTITY: u64 = 0x7DDC_3C72_1FC8_40F9; // RVA 0x03C14850
 const NATIVE_FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485; // RVA 0x03C08A00
 
@@ -230,12 +230,17 @@ pub fn bone_world_pos(g: &Game<'_>, h: ScriptHandle, bone_name: &str) -> Option<
     if idx < 0 {
         return None;
     }
+    let v = bone_position(g, h, idx)?;
+    let pt = Pt3::new(v.x, v.y, v.z);
+    pt.is_nonzero().then_some(pt)
+}
+
+pub fn bone_position(g: &Game<'_>, h: ScriptHandle, idx: i32) -> Option<Vec3> {
     let mut b = Args::new();
     b.handle(h).i32(idx);
     // SAFETY: ENTITY::GET_WORLD_POSITION_OF_ENTITY_BONE(Handle, i32) -> Vec3 (2 slots)
     let v = unsafe { g.call_by_hash(NATIVE_GET_WORLD_POSITION_OF_ENTITY_BONE, &b, 2) }?.vec3();
-    let pt = Pt3::new(v.x, v.y, v.z);
-    pt.is_nonzero().then_some(pt)
+    v.is_finite().then_some(v)
 }
 
 pub fn sample_vehicle_bones(g: &Game<'_>, h: ScriptHandle) -> VehicleBonePositions {
@@ -694,58 +699,100 @@ pub fn carry_visible(g: &Game<'_>, prop: ScriptHandle) -> Option<bool> {
     Some(unsafe { g.call_by_hash(NATIVE_IS_ENTITY_VISIBLE, &a, 1) }?.bool())
 }
 
-pub fn set_entity_collision(g: &Game<'_>, entity: ScriptHandle, toggle: bool) {
+// Some object classes override the virtual setter the typed SDK recognizes.
+// Use the same game command and layout as VIper's vise_helpers in that case.
+pub fn position_carry_prop(g: &Game<'_>, prop: ScriptHandle, at: Vec3) -> bool {
     let mut a = Args::new();
-    a.handle(entity).bool(toggle).bool(false);
-    // SAFETY: ENTITY::SET_ENTITY_COLLISION(Handle, bool, bool) -> void (RVA 0x03C134D0)
-    let _ = unsafe { g.call_by_hash(NATIVE_SET_ENTITY_COLLISION, &a, 0) };
+    a.handle(prop)
+        .vec3(at)
+        .bool(false)
+        .bool(false)
+        .bool(false)
+        .f32(0.0);
+    // SAFETY: ENTITY::SET_ENTITY_COORDS_NO_OFFSET(handle, vec3, bool, bool, bool, float).
+    unsafe { g.call_by_hash(0x53E2_5C7A_DC65_CCAE, &a, 0) }.is_some()
 }
 
-/// Triple-disables collision on a carried prop (FiveM / RAGE standard):
-/// 1. `SET_ENTITY_COLLISION(prop, false, false)`
-/// 2. `SET_ENTITY_COMPLETELY_DISABLE_COLLISION(prop, false, false)`
-/// 3. `SET_ENTITY_NO_COLLISION_ENTITY(prop, ped, false)`
-/// Guarantees an attached door/hood/engine block can NEVER trap the player's capsule!
-pub fn disable_carry_prop_collision(g: &Game<'_>, prop: ScriptHandle, ped: ScriptHandle) {
-    set_entity_collision(g, prop, false);
-    let mut comp = Args::new();
-    comp.handle(prop).bool(false).bool(false);
-    // SAFETY: ENTITY::SET_ENTITY_COMPLETELY_DISABLE_COLLISION(Handle, bool, bool) -> void (RVA 0x03C13540)
-    let _ = unsafe { g.call_by_hash(NATIVE_SET_ENTITY_COMPLETELY_DISABLE_COLLISION, &comp, 0) };
+pub fn carry_parent(g: &Game<'_>, prop: ScriptHandle) -> Option<ScriptHandle> {
+    let mut a = Args::new();
+    a.handle(prop);
+    // SAFETY: ENTITY::GET_ENTITY_ATTACHED_TO(handle) returns a two-slot handle.
+    Some(unsafe { g.call_by_hash(NATIVE_GET_ENTITY_ATTACHED_TO, &a, 2) }?.handle())
+}
 
+// Dual Wield and BodyProp pass three flags. Leave physics alone after pinning.
+pub fn disable_carry_prop_collision(g: &Game<'_>, prop: ScriptHandle, ped: ScriptHandle) -> bool {
+    let mut a = Args::new();
+    a.handle(prop).bool(false).bool(false).bool(false);
+    // SAFETY: ENTITY::SET_ENTITY_COLLISION(handle, bool, bool, bool).
+    let disabled = unsafe { g.call_by_hash(NATIVE_SET_ENTITY_COLLISION, &a, 0) }.is_some();
     let mut pair = Args::new();
     pair.handle(prop).handle(ped).bool(false);
-    // SAFETY: ENTITY::SET_ENTITY_NO_COLLISION_ENTITY(Handle, Handle, bool) -> void (RVA 0x03C14850)
+    // SAFETY: ENTITY::SET_ENTITY_NO_COLLISION_ENTITY(handle, handle, bool).
     let _ = unsafe { g.call_by_hash(NATIVE_SET_ENTITY_NO_COLLISION_ENTITY, &pair, 0) };
+    disabled
 }
 
-/// Attaches a carried car-part prop to the player's upper torso (`SKEL_SPINE3`) with triple collision off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pin {
+    Object,
+    BodyProp,
+    Ped,
+}
+
+fn pin_args(
+    prop: ScriptHandle,
+    ped: ScriptHandle,
+    bone: i32,
+    spec: crate::core_logic::CarryPropSpec,
+    pin: Pin,
+) -> Args {
+    let (x, y, z) = spec.offset;
+    let (pitch, roll, yaw) = spec.rot_deg;
+    let mut a = Args::new();
+    // 14 VI slots. Hostage Shield measured radians live. Keep both soft
+    // pinning and collision off across the three observed flag combinations.
+    a.handle(prop)
+        .handle(ped)
+        .i32(bone)
+        .vec3(Vec3::new(x, y, z))
+        .vec3(Vec3::new(pitch.to_radians(), roll.to_radians(), yaw.to_radians()))
+        .bool(false)
+        .bool(false)
+        .bool(pin == Pin::Ped)
+        .bool(pin != Pin::BodyProp)
+        .i32(2);
+    a
+}
+
 pub fn attach_carry_prop(
     g: &Game<'_>,
     prop: ScriptHandle,
     ped: ScriptHandle,
-    bone_idx: i32,
-    offset: (f32, f32, f32),
-    rot_deg: (f32, f32, f32),
+    bone: i32,
+    spec: crate::core_logic::CarryPropSpec,
+    pin: Pin,
 ) -> bool {
-    disable_carry_prop_collision(g, prop, ped);
-    let mut a = Args::new();
-    // Verified 14-slot GTA VI 1.0.2.1 layout (`dual-wield`, `driveby-any-weapon`, `rusty-anchor-band`).
-    a.handle(prop)
-        .handle(ped)
-        .i32(bone_idx)
-        .vec3(Vec3::new(offset.0, offset.1, offset.2))
-        .vec3(Vec3::new(rot_deg.0, rot_deg.1, rot_deg.2))
-        .bool(false)
-        .bool(false)
-        .bool(false)
-        .bool(true)
-        .i32(2);
-    // SAFETY: ENTITY::ATTACH_ENTITY_TO_ENTITY (0x54F8_6920_9464_42C7)
-    let ok = unsafe { g.call_by_hash(NATIVE_ATTACH_ENTITY_TO_ENTITY, &a, 0) }.is_some();
-    // Re-assert collision-off after attach so physics never re-enables capsule contact.
-    disable_carry_prop_collision(g, prop, ped);
-    ok
+    let a = pin_args(prop, ped, bone, spec, pin);
+    // SAFETY: ENTITY::ATTACH_ENTITY_TO_ENTITY, layout above. Dispatch only.
+    unsafe { g.call_by_hash(NATIVE_ATTACH_ENTITY_TO_ENTITY, &a, 0) }.is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn carry_command_packs_child_parent_index_radians_and_flags() {
+    let child = ScriptHandle([11, 12]);
+    let parent = ScriptHandle([21, 22]);
+    for (pin, flags) in [
+        (Pin::Object, [0, 0, 0, 1, 2]),
+        (Pin::BodyProp, [0, 0, 0, 0, 2]),
+        (Pin::Ped, [0, 0, 1, 1, 2]),
+    ] {
+        let a = pin_args(child, parent, 112, crate::core_logic::PROP_CAR_DOOR, pin);
+        assert_eq!(&a.slots()[..5], &[11, 12, 21, 22, 112]);
+        assert_eq!(a.slots()[8], core::f32::consts::FRAC_PI_2.to_bits() as u64);
+        assert_eq!(&a.slots()[9..], &flags);
+    }
 }
 
 pub fn detach_prop(g: &Game<'_>, prop: ScriptHandle) {
