@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.1.0-beta.6
+
+- **FIX — Real GTA VI Native Custom Part Installing (`_ADD_MOD_ITEM_TO_VEHICLE` / `_REMOVE_MOD_ITEM_FROM_VEHICLE`)**:
+  - Replaced pinned SDK's inverted `add_custom_item` / `remove_custom_item` calls with direct disassembly-verified GTA VI `1.0.2.1` natives: `VEHICLE::SET_VEHICLE_MOD_KIT(veh, 0)` (`0x3A33F4F946FA55EE`), `VEHICLE::_ADD_MOD_ITEM_TO_VEHICLE(veh, hash, false)` (`0xF8D9720AB9633C40`, RVA `0x04A7E390`), `VEHICLE::_REMOVE_MOD_ITEM_FROM_VEHICLE(veh, hash)` (`0xBAF45734DD937C4E`, RVA `0x04A8CF40`), and `VEHICLE::_IS_MOD_INSTALLED_ON_VEHICLE(veh, hash)` (`0x2A3EF9B7C56C783A`).
+- **NEW — Unmistakable In-World `[G]` / `D-Pad Left` (`Choose / Swap Parts`) Prompt at EVERY Car Bone**:
+  - Standing next to ANY bone on a car with the hood up (whether attached OR already detached!) now displays BOTH conflict-free prompts side-by-side:
+    - **`[E]` / `D-Pad Right`**: Quick action (`Detach` / `Install New` / `Rebuild` / `Unbolt` / `Mount` / `Fit Carried Part`).
+    - **`[G]` / `D-Pad Left`**: Opens the **Bone Part Picker** directly for that exact bone with one press (zero menu-hunting!) — and switches to **`Drop <Part>`** while carrying a 3D prop!
+- **NEW — Rich Mechanical, Performance & Custom Part Catalog at EVERY Bone (Even on Stock NPC Cars!)**:
+  - **Engine Bay**: Brand-New Hood, Rebuild Engine, **Forged Engine Block (Fireproof & Zero Degradation)**, **Nitrous Oxide (N2O) Bottle Kit**, Fuel Tank Service, all 6 **ECU / Turbo Tune Stages** (`Stock` through `Stage 5 Drag +100%`), plus direct **Native Custom Parts**!
+  - **Wheels & Tires**: Unbolt/Mount individual or all 4 tires, **Bulletproof Kevlar Tires**, **Drift Slicks vs Street Grip Compound** (`SET_VEHICLE_REDUCE_GRIP`), **Reinforced Forged Suspension & Hubs** (`SET_VEHICLE_CAN_DEFORM_WHEELS` / `SET_VEHICLE_WHEELS_CAN_BREAK`), plus direct **Native Custom Parts**!
+  - **Doors / Hood / Trunk**: Detach/Fit individual panel (always available even after detached!), Window Pane replacement, **Reinforced Chassis Armor**, **Shop Respray Paint**, plus direct **Native Custom Parts**!
+  - **Exhaust / Rear**: **Performance Exhaust & Top-Speed Kit** (`MODIFY_VEHICLE_TOP_SPEED`), **Nitrous Oxide Refill**, Wash & Detail, Body Repair, Full Overhaul, plus **Browse ALL Native Custom Parts** (both by slot and flat list)!
+  - Selecting any replacement part or upgrade puts the matching verified 3D GTA VI prop in your hands so you walk up to the car bone and press `[E]` / `D-Pad Right` to bolt it on!
+- **Diagnostic Logging**: Logs vehicle model, bone zone, `SET_VEHICLE_MOD_KIT`, `custom_items` count, chosen part hash, carry-prop spawn, and install verification to VIper logs on user actions (zero tick spam).
+
 ## v0.1.0-beta.5
 
 - **FIX — Detached Parts Always Reinstallable After Closing & Reopening Hood**:

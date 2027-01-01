@@ -214,11 +214,20 @@ pub fn carry_spec_for_op(op: MechanicOp) -> (CarryPropSpec, VehiclePartZone) {
         MechanicOp::MountAllTyres | MechanicOp::SetBulletproofTyres(_) => {
             (PROP_SUPER_WHEEL, VehiclePartZone::Wheel(WheelSlot::FrontLeft))
         }
-        MechanicOp::ServiceEngine | MechanicOp::FullOverhaul => {
+        MechanicOp::ServiceEngine | MechanicOp::FullOverhaul | MechanicOp::InstallForgedBlock => {
             (PROP_ENGINE_BLOCK, VehiclePartZone::EngineBay)
         }
-        MechanicOp::ServicePetrolTank => (PROP_CAR_BATTERY, VehiclePartZone::EngineBay),
+        MechanicOp::ServicePetrolTank | MechanicOp::InstallNitrousKit => {
+            (PROP_CAR_BATTERY, VehiclePartZone::EngineBay)
+        }
         MechanicOp::ApplyTuneStage(_) => (PROP_TOOLBOX, VehiclePartZone::EngineBay),
+        MechanicOp::SetDriftTyres(_) => {
+            (PROP_SUPER_WHEEL, VehiclePartZone::Wheel(WheelSlot::FrontLeft))
+        }
+        MechanicOp::InstallReinforcedSuspension => {
+            (PROP_CAR_BUMPER, VehiclePartZone::Wheel(WheelSlot::FrontLeft))
+        }
+        MechanicOp::InstallPerformanceExhaust => (PROP_CAR_EXHAUST, VehiclePartZone::Exhaust),
         MechanicOp::RepairBody => (PROP_CAR_BUMPER, VehiclePartZone::BodyExterior),
         MechanicOp::WashVehicle => (PROP_WASH_BOTTLE, VehiclePartZone::BodyExterior),
         MechanicOp::ApplyRespray(_) => (PROP_SPRAYPAINT, VehiclePartZone::BodyExterior),
@@ -248,6 +257,12 @@ pub fn carry_part_label(op: MechanicOp) -> String {
         MechanicOp::SetBulletproofTyres(false) => String::from("Standard Street Tires"),
         MechanicOp::InstallWindow(w) | MechanicOp::RemoveWindow(w) => String::from(w.name()),
         MechanicOp::ServiceEngine => String::from("Fresh Engine Parts"),
+        MechanicOp::InstallForgedBlock => String::from("Forged Engine Block"),
+        MechanicOp::InstallNitrousKit => String::from("Nitrous Oxide (N2O) Kit"),
+        MechanicOp::SetDriftTyres(true) => String::from("Drift Slicks Compound"),
+        MechanicOp::SetDriftTyres(false) => String::from("Street Grip Tires"),
+        MechanicOp::InstallReinforcedSuspension => String::from("Forged Suspension & Hubs"),
+        MechanicOp::InstallPerformanceExhaust => String::from("Performance Exhaust Kit"),
         MechanicOp::ServicePetrolTank => String::from("Fuel Line & Tank Kit"),
         MechanicOp::RepairBody => String::from("Bodywork & Bumper Kit"),
         MechanicOp::WashVehicle => String::from("Detailing Kit"),
@@ -1062,6 +1077,11 @@ pub enum MechanicOp {
     RemoveWindow(WindowSlot),
     InstallWindow(WindowSlot),
     ServiceEngine,
+    InstallForgedBlock,
+    InstallNitrousKit,
+    SetDriftTyres(bool),
+    InstallReinforcedSuspension,
+    InstallPerformanceExhaust,
     ServicePetrolTank,
     RepairBody,
     WashVehicle,
@@ -1091,18 +1111,24 @@ impl MechanicOp {
     pub const fn anim_kind(self) -> WorkAnimKind {
         match self {
             Self::OpenDoor(_) | Self::CloseDoor(_) => WorkAnimKind::QuickToggle,
-            Self::ServiceEngine | Self::ServicePetrolTank => WorkAnimKind::InspectEngine,
+            Self::ServiceEngine
+            | Self::InstallForgedBlock
+            | Self::InstallNitrousKit
+            | Self::ServicePetrolTank => WorkAnimKind::InspectEngine,
             Self::DetachDoor(_)
             | Self::InstallDoor(_)
             | Self::RemoveWindow(_)
             | Self::InstallWindow(_)
-            | Self::RepairBody => WorkAnimKind::WeldPanel,
+            | Self::RepairBody
+            | Self::InstallReinforcedSuspension => WorkAnimKind::WeldPanel,
             Self::RemoveTyre(_)
             | Self::MountTyre(_)
             | Self::MountAllTyres
-            | Self::SetBulletproofTyres(_) => WorkAnimKind::TireWork,
+            | Self::SetBulletproofTyres(_)
+            | Self::SetDriftTyres(_) => WorkAnimKind::TireWork,
             Self::WashVehicle | Self::ApplyRespray(_) => WorkAnimKind::WashBuff,
             Self::ApplyTuneStage(_)
+            | Self::InstallPerformanceExhaust
             | Self::ToggleCustomItem { .. }
             | Self::FullOverhaul => WorkAnimKind::ToolboxTune,
         }
@@ -1124,6 +1150,12 @@ impl MechanicOp {
             Self::SetBulletproofTyres(true) => 850,
             Self::InstallWindow(_) => 110,
             Self::ServiceEngine => 450,
+            Self::InstallForgedBlock => 950,
+            Self::InstallNitrousKit => 650,
+            Self::SetDriftTyres(true) => 420,
+            Self::SetDriftTyres(false) => 220,
+            Self::InstallReinforcedSuspension => 750,
+            Self::InstallPerformanceExhaust => 520,
             Self::ServicePetrolTank => 260,
             Self::RepairBody => 320,
             Self::WashVehicle => 60,
@@ -1148,6 +1180,14 @@ impl MechanicOp {
             Self::RemoveWindow(w) => format!("Removing {}...", w.name()),
             Self::InstallWindow(w) => format!("Sealing New {}...", w.name()),
             Self::ServiceEngine => String::from("Rebuilding Engine & Changing Oil..."),
+            Self::InstallForgedBlock => String::from("Dropping In Forged Engine Block..."),
+            Self::InstallNitrousKit => String::from("Plumbing Nitrous Oxide (N2O) Kit..."),
+            Self::SetDriftTyres(true) => String::from("Mounting Drift Slicks Compound..."),
+            Self::SetDriftTyres(false) => String::from("Mounting Street Grip Compound..."),
+            Self::InstallReinforcedSuspension => {
+                String::from("Bolting Forged Suspension & Hubs...")
+            }
+            Self::InstallPerformanceExhaust => String::from("Welding Performance Exhaust Kit..."),
             Self::ServicePetrolTank => String::from("Patching Fuel Lines & Tank..."),
             Self::RepairBody => String::from("Pulling Dents & Welding Chassis..."),
             Self::WashVehicle => String::from("Washing & Waxing Bodywork..."),
@@ -1181,6 +1221,18 @@ impl MechanicOp {
             Self::RemoveWindow(w) => format!("Removed {}.", w.name()),
             Self::InstallWindow(w) => format!("Installed new {}!", w.name()),
             Self::ServiceEngine => String::from("Engine rebuilt to 100%!"),
+            Self::InstallForgedBlock => {
+                String::from("Forged Engine Block installed (fireproof & zero degradation)!")
+            }
+            Self::InstallNitrousKit => String::from("Nitrous Oxide (N2O) Kit installed & filled 100%!"),
+            Self::SetDriftTyres(true) => String::from("Drift Slicks mounted (reduced grip active)!"),
+            Self::SetDriftTyres(false) => String::from("Street Performance Grip tires mounted!"),
+            Self::InstallReinforcedSuspension => {
+                String::from("Forged Suspension & unbreakable hubs installed!")
+            }
+            Self::InstallPerformanceExhaust => {
+                String::from("Performance Exhaust & Top-Speed tune installed (+25%)!")
+            }
             Self::ServicePetrolTank => String::from("Fuel tank & lines restored to 100%!"),
             Self::RepairBody => String::from("Chassis & bodywork repaired to 100%!"),
             Self::WashVehicle => String::from("Vehicle washed & detailed spotless!"),
@@ -2252,5 +2304,46 @@ mod tests {
 
         let (eng_prop, _) = carry_spec_for_op(MechanicOp::ServiceEngine);
         assert_eq!(eng_prop.model_hash, PROP_ENGINE_BLOCK.model_hash);
+    }
+
+    #[test]
+    fn mechanical_and_performance_bone_upgrades_have_props_costs_and_labels() {
+        let ops = [
+            (
+                MechanicOp::InstallForgedBlock,
+                PROP_ENGINE_BLOCK.model_hash,
+                VehiclePartZone::EngineBay,
+            ),
+            (
+                MechanicOp::InstallNitrousKit,
+                PROP_CAR_BATTERY.model_hash,
+                VehiclePartZone::EngineBay,
+            ),
+            (
+                MechanicOp::SetDriftTyres(true),
+                PROP_SUPER_WHEEL.model_hash,
+                VehiclePartZone::Wheel(WheelSlot::FrontLeft),
+            ),
+            (
+                MechanicOp::InstallReinforcedSuspension,
+                PROP_CAR_BUMPER.model_hash,
+                VehiclePartZone::Wheel(WheelSlot::FrontLeft),
+            ),
+            (
+                MechanicOp::InstallPerformanceExhaust,
+                PROP_CAR_EXHAUST.model_hash,
+                VehiclePartZone::Exhaust,
+            ),
+        ];
+        for (op, expected_hash, expected_zone) in ops {
+            let (prop, zone) = carry_spec_for_op(op);
+            assert_eq!(prop.model_hash, expected_hash);
+            assert_eq!(zone, expected_zone);
+            assert!(!op.is_instant());
+            assert!(op.part_cost() > 0);
+            assert!(!op.progress_label().is_empty());
+            assert!(!op.done_label().is_empty());
+            assert!(!carry_part_label(op).is_empty());
+        }
     }
 }

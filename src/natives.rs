@@ -79,6 +79,23 @@ const NATIVE_CLEAR_IMMOBILISER_B: u64 = 0xEF71_85CF_3B34_C7C6;
 
 /// `(Handle veh, i32 modKit) -> void` (`VEHICLE::SET_VEHICLE_MOD_KIT`, RVA `0x04A93DF0`).
 const NATIVE_SET_VEHICLE_MOD_KIT: u64 = 0x3A33_F4F9_46FA_55EE;
+/// `(Handle veh, u32 itemHash, bool) -> void` (`VEHICLE::_ADD_MOD_ITEM_TO_VEHICLE`, RVA `0x04A7E390`).
+/// Verified in `profiles/natives.1.0.2.1.json`, `vicehook_bridge.rs`, and `trainer/veh_extras.rs`.
+const NATIVE_ADD_MOD_ITEM_TO_VEHICLE: u64 = 0xF8D9_720A_B963_3C40;
+/// `(Handle veh, u32 itemHash) -> void` (`VEHICLE::_REMOVE_MOD_ITEM_FROM_VEHICLE`, RVA `0x04A8CF40`).
+const NATIVE_REMOVE_MOD_ITEM_FROM_VEHICLE: u64 = 0xBAF4_5734_DD93_7C4E;
+/// `(Handle veh, u32 itemHash) -> bool` (`VEHICLE::_IS_MOD_INSTALLED_ON_VEHICLE`, RVA `0x04A89070`).
+const NATIVE_IS_MOD_INSTALLED_ON_VEHICLE: u64 = 0x2A3E_F9B7_C56C_783A;
+
+/// Verified GTA VI `1.0.2.1` mechanical & performance upgrade natives (`profiles/natives.1.0.2.1.json` & `trainer/veh_extras.rs`).
+const NATIVE_OVERRIDE_NITROUS_CAPACITY: u64 = 0x2004_0CD6_E831_8D64; // (Handle, f32) RVA 0x04A8C300
+const NATIVE_SET_NITROUS_LEVEL: u64 = 0xF860_8BD9_6BB7_A1E7; // (Handle, f32) RVA 0x04A907B0
+const NATIVE_SET_VEHICLE_REDUCE_GRIP: u64 = 0x1196_3553_6CC8_6D8E; // (Handle, bool) RVA 0x04A94350
+const NATIVE_SET_VEHICLE_CAN_DEFORM_WHEELS: u64 = 0x62DC_6767_1EB5_7C32; // (Handle, bool) RVA 0x04A92330
+const NATIVE_SET_VEHICLE_WHEELS_CAN_BREAK: u64 = 0xFD8A_0488_7C6E_C83B; // (Handle, bool) RVA 0x04A94F50
+const NATIVE_SET_VEHICLE_ENGINE_CAN_DEGRADE: u64 = 0x58E3_D977_B71B_3EC8; // (Handle, bool) RVA 0x04A930A0
+const NATIVE_SET_DISABLE_VEHICLE_ENGINE_FIRES: u64 = 0xD4F9_46A1_2EB9_11A0; // (Handle, bool) RVA 0x04A80870
+const NATIVE_MODIFY_VEHICLE_TOP_SPEED: u64 = 0x8B35_3295_CA52_6C73; // (Handle, f32) RVA 0x04A8BE20
 
 /// `(Handle ped, i32 ms)` — Verified GTA VI `TASK_CROUCH` (`CTaskCrouch`, posture mode 1 -> 0).
 const NATIVE_TASK_CROUCH: u64 = 0x6794_53DC_5EB4_A040;
@@ -434,6 +451,94 @@ pub fn ensure_mod_kit(g: &Game<'_>, h: ScriptHandle) {
     a.handle(h).i32(0);
     // SAFETY: VEHICLE::SET_VEHICLE_MOD_KIT(Handle, i32) -> void (RVA 0x04A93DF0)
     let _ = unsafe { g.call_by_hash(NATIVE_SET_VEHICLE_MOD_KIT, &a, 0) };
+}
+
+/// Installs a verified GTA VI `1.0.2.1` vehicle customisation item using `_ADD_MOD_ITEM_TO_VEHICLE`
+/// (`0xF8D9720AB9633C40`, `(Handle, u32 hash, bool false)`), avoiding the inverted hash in pinned SDK.
+pub fn add_mod_item(g: &Game<'_>, h: ScriptHandle, item_hash: u32) -> bool {
+    ensure_mod_kit(g, h);
+    let mut a = Args::new();
+    a.handle(h).u32(item_hash).bool(false);
+    // SAFETY: VEHICLE::_ADD_MOD_ITEM_TO_VEHICLE(Handle, u32, bool) -> void (RVA 0x04A7E390)
+    unsafe { g.call_by_hash(NATIVE_ADD_MOD_ITEM_TO_VEHICLE, &a, 0) }.is_some()
+}
+
+/// Removes a verified GTA VI `1.0.2.1` vehicle customisation item using `_REMOVE_MOD_ITEM_FROM_VEHICLE`
+/// (`0xBAF45734DD937C4E`, `(Handle, u32 hash)`).
+pub fn remove_mod_item(g: &Game<'_>, h: ScriptHandle, item_hash: u32) -> bool {
+    ensure_mod_kit(g, h);
+    let mut a = Args::new();
+    a.handle(h).u32(item_hash);
+    // SAFETY: VEHICLE::_REMOVE_MOD_ITEM_FROM_VEHICLE(Handle, u32) -> void (RVA 0x04A8CF40)
+    unsafe { g.call_by_hash(NATIVE_REMOVE_MOD_ITEM_FROM_VEHICLE, &a, 0) }.is_some()
+}
+
+/// Queries `VEHICLE::_IS_MOD_INSTALLED_ON_VEHICLE(Handle, u32) -> bool`.
+pub fn is_mod_installed(g: &Game<'_>, h: ScriptHandle, item_hash: u32) -> bool {
+    let mut a = Args::new();
+    a.handle(h).u32(item_hash);
+    // SAFETY: VEHICLE::_IS_MOD_INSTALLED_ON_VEHICLE(Handle, u32) -> bool (RVA 0x04A89070)
+    unsafe { g.call_by_hash(NATIVE_IS_MOD_INSTALLED_ON_VEHICLE, &a, 1) }.is_some_and(|r| r.bool())
+}
+
+/// Installs & fills a full Nitrous Oxide (N2O) bottle kit on the vehicle.
+pub fn install_nitrous_kit(g: &Game<'_>, h: ScriptHandle) {
+    let mut cap = Args::new();
+    cap.handle(h).f32(100.0);
+    // SAFETY: VEHICLE::_OVERRIDE_NITROUS_CAPACITY(Handle, f32) -> void (RVA 0x04A8C300)
+    let _ = unsafe { g.call_by_hash(NATIVE_OVERRIDE_NITROUS_CAPACITY, &cap, 0) };
+
+    let mut lvl = Args::new();
+    lvl.handle(h).f32(1.0);
+    // SAFETY: VEHICLE::_SET_NITROUS_LEVEL(Handle, f32) -> void (RVA 0x04A907B0)
+    let _ = unsafe { g.call_by_hash(NATIVE_SET_NITROUS_LEVEL, &lvl, 0) };
+}
+
+/// Swaps between Drift Slicks (`reduce_grip = true`) and Street Performance Grip (`false`).
+pub fn set_drift_tyres(g: &Game<'_>, h: ScriptHandle, drift: bool) {
+    let mut a = Args::new();
+    a.handle(h).bool(drift);
+    // SAFETY: VEHICLE::SET_VEHICLE_REDUCE_GRIP(Handle, bool) -> void (RVA 0x04A94350)
+    let _ = unsafe { g.call_by_hash(NATIVE_SET_VEHICLE_REDUCE_GRIP, &a, 0) };
+}
+
+/// Installs reinforced forged wheel hubs & suspension (wheels cannot deform or snap off).
+pub fn install_reinforced_suspension(g: &Game<'_>, h: ScriptHandle) {
+    let mut a = Args::new();
+    a.handle(h).bool(false);
+    // SAFETY: VEHICLE::SET_VEHICLE_CAN_DEFORM_WHEELS(Handle, bool) -> void (RVA 0x04A92330)
+    let _ = unsafe { g.call_by_hash(NATIVE_SET_VEHICLE_CAN_DEFORM_WHEELS, &a, 0) };
+    // SAFETY: VEHICLE::SET_VEHICLE_WHEELS_CAN_BREAK(Handle, bool) -> void (RVA 0x04A94F50)
+    let _ = unsafe { g.call_by_hash(NATIVE_SET_VEHICLE_WHEELS_CAN_BREAK, &a, 0) };
+    set_body_health(g, h, 1000.0);
+}
+
+/// Installs a Forged Engine Block: 100% engine/fuel health, fireproof, and zero engine degradation.
+pub fn install_forged_engine_block(g: &Game<'_>, h: ScriptHandle) {
+    set_engine_health(g, h, 1000.0);
+    set_petrol_tank_health(g, h, 1000.0);
+    let mut no_deg = Args::new();
+    no_deg.handle(h).bool(false);
+    // SAFETY: VEHICLE::SET_VEHICLE_ENGINE_CAN_DEGRADE(Handle, bool) -> void (RVA 0x04A930A0)
+    let _ = unsafe { g.call_by_hash(NATIVE_SET_VEHICLE_ENGINE_CAN_DEGRADE, &no_deg, 0) };
+
+    let mut no_fire = Args::new();
+    no_fire.handle(h).bool(true);
+    // SAFETY: VEHICLE::SET_DISABLE_VEHICLE_ENGINE_FIRES(Handle, bool) -> void (RVA 0x04A80870)
+    let _ = unsafe { g.call_by_hash(NATIVE_SET_DISABLE_VEHICLE_ENGINE_FIRES, &no_fire, 0) };
+    unlock_vehicle_no_key(g, h);
+}
+
+/// Installs a Performance Exhaust & Top-Speed tune (`+25%` top speed modifier).
+pub fn install_performance_exhaust(g: &Game<'_>, h: ScriptHandle, veh: &Vehicle<'_>) {
+    let mut a = Args::new();
+    a.handle(h).f32(25.0);
+    // SAFETY: VEHICLE::MODIFY_VEHICLE_TOP_SPEED(Handle, f32) -> void (RVA 0x04A8BE20)
+    let _ = unsafe { g.call_by_hash(NATIVE_MODIFY_VEHICLE_TOP_SPEED, &a, 0) };
+    let cur = veh.power_percent().unwrap_or(0.0);
+    if cur < 25.0 {
+        let _ = veh.set_power_percent(25.0);
+    }
 }
 
 /// Captures a full live diagnostic snapshot of `veh`, merging persistent per-vehicle `tracked`

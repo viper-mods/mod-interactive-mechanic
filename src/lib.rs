@@ -71,8 +71,11 @@ const STORE_INSTALLED: &str = "career.parts_installed";
 const STORE_REMOVED: &str = "career.parts_removed";
 const STORE_EARNED: &str = "career.total_earned";
 
-// Context button prompt name (single unobtrusive `[E]` / `D-Pad Right` context prompt).
+// Context button prompts (conflict-free on foot near open-hood parked cars, withdrawn instantly in vehicles):
+// - `[E]` / `D-Pad Right`: quick action (Detach / Install / Fit Carried Part / Pop Hood)
+// - `[G]` / `D-Pad Left`: open Bone Part Picker directly for the bone you are standing at (or Drop Carried Part)
 const PROMPT_PRIMARY: &str = "mechanic_interact";
+const PROMPT_PICK_PART: &str = "mechanic_pick_part";
 /// Lightweight heartbeat interval (ms); avoids per-frame native spam.
 const HEARTBEAT_MS: u64 = 350;
 /// Nearest-garage blip refresh cadence (ms).
@@ -92,6 +95,7 @@ const PAGE_WORK_ORDERS: u32 = 9;
 const PAGE_SETTINGS: u32 = 10;
 const PAGE_GARAGES: u32 = 11;
 const PAGE_BONE_PICKER: u32 = 12;
+const PAGE_ALL_CUSTOM_ITEMS: u32 = 13;
 
 /// Maximum time (ms) to wait for a carry prop model to stream before falling back gracefully.
 const PROP_STREAM_TIMEOUT_MS: u64 = 2_500;
@@ -130,9 +134,10 @@ struct PendingOrderSpawn {
     started_ms: u64,
 }
 
-/// Cached live proximity target for `[E]` / `D-Pad Right` context prompt.
+/// Cached live proximity target for `[E]` / `D-Pad Right` & `[G]` / `D-Pad Left` context prompts.
 struct ProximityTarget {
     veh: ScriptHandle,
+    zone: Option<VehiclePartZone>,
     prompts: ZonePrompts,
 }
 
@@ -182,9 +187,11 @@ enum MainRowAction {
 enum BonePickerAction {
     Op(MechanicOp),
     OpenCustomSlots,
+    OpenAllCustomItems,
     OpenRespray,
     OpenPanels,
     OpenWheels,
+    OpenMainMenu,
     None,
 }
 
@@ -241,12 +248,18 @@ struct ModState {
     pending_spawn: Option<PendingOrderSpawn>,
     /// Selected vehicle customisation slot for `PAGE_CUSTOM_ITEMS`.
     selected_custom_slot: u32,
+    /// When set by pressing `[G]` / `D-Pad Left` at a car bone, `MechanicMenu::open` jumps straight
+    /// into `PAGE_BONE_PICKER` for that exact bone without extra menu clicks.
+    open_to_bone: Option<VehiclePartZone>,
+    /// Last bone zone shown in `PAGE_BONE_PICKER` so refreshes stay locked to the chosen bone.
+    active_picker_zone: Option<VehiclePartZone>,
     /// Dynamic row maps for menu dispatch.
     main_actions: Vec<MainRowAction>,
     bone_picker_actions: Vec<BonePickerAction>,
     panel_actions: Vec<PanelRowAction>,
     work_order_actions: Vec<WorkOrderRowAction>,
     listed_custom_items: Vec<(u32, bool)>,
+    listed_all_custom_items: Vec<(u32, u32, bool)>,
     listed_custom_slots: Vec<(u32, usize, usize)>,
     sorted_garages: Vec<usize>,
     /// Rolling counter to diversify spawned Customer Work Order models.
@@ -279,11 +292,14 @@ impl ModState {
             work_order: None,
             pending_spawn: None,
             selected_custom_slot: 0,
+            open_to_bone: None,
+            active_picker_zone: None,
             main_actions: Vec::new(),
             bone_picker_actions: Vec::new(),
             panel_actions: Vec::new(),
             work_order_actions: Vec::new(),
             listed_custom_items: Vec::new(),
+            listed_all_custom_items: Vec::new(),
             listed_custom_slots: Vec::new(),
             sorted_garages: Vec::new(),
             job_seed: 0,
@@ -485,15 +501,27 @@ fn try_attach_carried_prop(g: &Game<'_>, c: &mut CarriedPart, now: u64) -> bool 
     let heading = me.heading().unwrap_or(0.0);
     if let Ok(obj) = g.spawn_object(model, pos, heading) {
         if let Ok(obj_h) = obj.entity().handle() {
-            let _ = natives::attach_carry_prop(
+            let attached = natives::attach_carry_prop(
                 g,
                 obj_h,
                 ped_h,
                 c.prop_spec.offset,
                 c.prop_spec.rot_deg,
             );
+            viper::log!(
+                "interactive-mechanic: spawned carry prop '{}' (0x{:016X}) attached={}",
+                c.prop_spec.prop_name,
+                c.prop_spec.model_hash,
+                attached
+            );
             c.prop_handle = Some(obj_h);
         }
+    } else {
+        viper::log!(
+            "interactive-mechanic: carry prop '{}' (0x{:016X}) spawn fallback (still fittable)",
+            c.prop_spec.prop_name,
+            c.prop_spec.model_hash
+        );
     }
     c.prop_spawn_done = true;
     true
@@ -843,6 +871,7 @@ fn resolve_vehicle_zone(
 
 fn withdraw_all_prompts(g: &Game<'_>, st: &mut ModState) {
     g.withdraw_prompt(PROMPT_PRIMARY);
+    g.withdraw_prompt(PROMPT_PICK_PART);
     st.proximity = None;
 }
 
@@ -911,7 +940,7 @@ fn execute_op_now(
                 st.hood_notified_veh = Some(h);
                 drop(st);
                 let _ = g.notify(
-                    "Hood open — Mechanic Mode ACTIVE! Walk around the car & press [E] / D-Pad Right on parts.",
+                    "Hood open — Mechanic Mode ACTIVE! Press [E] to detach/fit or [G] / D-Pad Left at any bone to Choose / Swap Parts!",
                 );
             }
         }
@@ -1030,6 +1059,41 @@ fn execute_op_now(
             st.career.parts_installed = st.career.parts_installed.saturating_add(1);
             st.save_career(g);
         }
+        MechanicOp::InstallForgedBlock => {
+            natives::install_forged_engine_block(g, h);
+            viper::log!("interactive-mechanic: installed Forged Engine Block (fireproof + no degrade)");
+            let mut st = state.borrow_mut();
+            st.career.parts_installed = st.career.parts_installed.saturating_add(1);
+            st.save_career(g);
+        }
+        MechanicOp::InstallNitrousKit => {
+            natives::install_nitrous_kit(g, h);
+            viper::log!("interactive-mechanic: installed Nitrous Oxide (N2O) Kit (100% fill)");
+            let mut st = state.borrow_mut();
+            st.career.parts_installed = st.career.parts_installed.saturating_add(1);
+            st.save_career(g);
+        }
+        MechanicOp::SetDriftTyres(drift) => {
+            natives::set_drift_tyres(g, h, drift);
+            viper::log!("interactive-mechanic: set drift tire compound reduce_grip={drift}");
+            let mut st = state.borrow_mut();
+            st.career.parts_installed = st.career.parts_installed.saturating_add(1);
+            st.save_career(g);
+        }
+        MechanicOp::InstallReinforcedSuspension => {
+            natives::install_reinforced_suspension(g, h);
+            viper::log!("interactive-mechanic: installed Forged Reinforced Suspension & Hubs");
+            let mut st = state.borrow_mut();
+            st.career.parts_installed = st.career.parts_installed.saturating_add(1);
+            st.save_career(g);
+        }
+        MechanicOp::InstallPerformanceExhaust => {
+            natives::install_performance_exhaust(g, h, &veh);
+            viper::log!("interactive-mechanic: installed Performance Exhaust (+25% top speed)");
+            let mut st = state.borrow_mut();
+            st.career.parts_installed = st.career.parts_installed.saturating_add(1);
+            st.save_career(g);
+        }
         MechanicOp::ServicePetrolTank => {
             natives::set_petrol_tank_health(g, h, 1000.0);
             let mut st = state.borrow_mut();
@@ -1074,19 +1138,28 @@ fn execute_op_now(
             st.save_career(g);
         }
         MechanicOp::ToggleCustomItem { hash, install } => {
-            // Standard GTA V / FiveM / GTA VI requirement: ensure mod kit 0 before mutating mods.
-            natives::ensure_mod_kit(g, h);
-            if install {
-                veh.add_custom_item(hash)?;
-                let mut st = state.borrow_mut();
-                st.career.parts_installed = st.career.parts_installed.saturating_add(1);
-                st.save_career(g);
+            // Verified GTA VI 1.0.2.1 natives: SET_VEHICLE_MOD_KIT(0) +
+            // _ADD_MOD_ITEM_TO_VEHICLE (0xF8D9720AB9633C40, 3 args) /
+            // _REMOVE_MOD_ITEM_FROM_VEHICLE (0xBAF45734DD937C4E, 2 args).
+            let before_inst = natives::is_mod_installed(g, h, hash)
+                || veh.has_custom_item(hash).unwrap_or(false);
+            let ok = if install {
+                natives::add_mod_item(g, h, hash)
             } else {
-                veh.remove_custom_item(hash)?;
-                let mut st = state.borrow_mut();
+                natives::remove_mod_item(g, h, hash)
+            };
+            let after_inst = natives::is_mod_installed(g, h, hash)
+                || veh.has_custom_item(hash).unwrap_or(false);
+            viper::log!(
+                "interactive-mechanic: custom_item {hash:#010X} install={install} native_ok={ok} installed: {before_inst} -> {after_inst}"
+            );
+            let mut st = state.borrow_mut();
+            if install {
+                st.career.parts_installed = st.career.parts_installed.saturating_add(1);
+            } else {
                 st.career.parts_removed = st.career.parts_removed.saturating_add(1);
-                st.save_career(g);
             }
+            st.save_career(g);
         }
     }
 
@@ -1159,6 +1232,8 @@ fn begin_mechanic_op(
         && matches!(
             op,
             MechanicOp::ServiceEngine
+                | MechanicOp::InstallForgedBlock
+                | MechanicOp::InstallNitrousKit
                 | MechanicOp::ServicePetrolTank
                 | MechanicOp::ApplyTuneStage(_)
         )
@@ -1637,10 +1712,12 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
             let mut st = state.borrow_mut();
             st.carry_prompt_action = None;
             g.withdraw_prompt(PROMPT_PRIMARY);
+            g.withdraw_prompt(PROMPT_PICK_PART);
         } else if fit_op.is_some() && dist_zone <= fit_reach {
             let verb = if is_scrap { "Re-Mount" } else { "Fit" };
             let prompt_txt = format!("{verb} {label}");
             let _ = g.offer_prompt(PROMPT_PRIMARY, &prompt_txt);
+            let _ = g.offer_prompt(PROMPT_PICK_PART, &format!("Drop {label}"));
             let mut st = state.borrow_mut();
             st.carry_prompt_action = Some(CarryPromptAction::FitAtBone);
             if let Some(c) = st.carried.as_mut() {
@@ -1649,7 +1726,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
                 }
                 c.subtitle = g
                     .subtitle(
-                        &format!("Ready! Press [E] / D-Pad Right to {verb} {label}"),
+                        &format!("Ready! Press [E] to {verb} {label}  |  [G] to Drop"),
                         550,
                     )
                     .ok();
@@ -1657,6 +1734,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
         } else if is_scrap && dist_car >= 2.8 {
             let prompt_txt = format!("Set Down {label}");
             let _ = g.offer_prompt(PROMPT_PRIMARY, &prompt_txt);
+            let _ = g.offer_prompt(PROMPT_PICK_PART, &format!("Drop {label}"));
             let mut st = state.borrow_mut();
             st.carry_prompt_action = Some(CarryPromptAction::SetDownScrap);
             if let Some(c) = st.carried.as_mut() {
@@ -1674,18 +1752,19 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
             let mut st = state.borrow_mut();
             st.carry_prompt_action = None;
             g.withdraw_prompt(PROMPT_PRIMARY);
+            let _ = g.offer_prompt(PROMPT_PICK_PART, &format!("Drop {label}"));
             if let Some(c) = st.carried.as_mut() {
                 if let Some(old) = c.subtitle.take() {
                     g.remove_subtitle(old);
                 }
                 let guide = if is_scrap {
                     format!(
-                        "Carrying {label} — walk away to Set Down, or to {} to Re-Mount",
+                        "Carrying {label} — walk to {} to Re-Mount, or press [G] / D-Pad Left to Drop",
                         target_zone.label()
                     )
                 } else {
                     format!(
-                        "Carrying {label} — walk to {} ({:.1}m) to fit",
+                        "Carrying {label} — walk to {} ({:.1}m) to fit  |  [G] to Drop",
                         target_zone.label(),
                         dist_zone
                     )
@@ -1799,7 +1878,7 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
             };
             if should_toast {
                 let _ = g.notify(
-                    "Mechanic Mode Active (Hood Up)! Walk around the car & press [E] / D-Pad Right on parts.",
+                    "Mechanic Mode Active (Hood Up)! Press [E] to detach/fit or [G] / D-Pad Left at any bone to Choose / Swap Parts!",
                 );
             }
         }
@@ -1815,7 +1894,12 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
 
         let prompts = prompts_for_zone(hit.zone, &diag);
         let _ = g.offer_prompt(PROMPT_PRIMARY, &prompts.primary_label);
-        state.borrow_mut().proximity = Some(ProximityTarget { veh: veh_h, prompts });
+        let _ = g.offer_prompt(PROMPT_PICK_PART, "Choose / Swap Parts");
+        state.borrow_mut().proximity = Some(ProximityTarget {
+            veh: veh_h,
+            zone: Some(hit.zone),
+            prompts,
+        });
         return Ok(Flow::Continue);
     }
 
@@ -1840,8 +1924,10 @@ fn mechanic_heartbeat(g: &Game<'_>, state: &Rc<RefCell<ModState>>) -> Result<Flo
     if at_hood && natives::does_door_exist(g, veh_h, DoorSlot::Hood) {
         let label = String::from("Pop Hood (Start Mechanic Work)");
         let _ = g.offer_prompt(PROMPT_PRIMARY, &label);
+        g.withdraw_prompt(PROMPT_PICK_PART);
         state.borrow_mut().proximity = Some(ProximityTarget {
             veh: veh_h,
+            zone: None,
             prompts: ZonePrompts {
                 primary_label: label,
                 primary_op: MechanicOp::OpenDoor(DoorSlot::Hood),
@@ -2175,24 +2261,50 @@ impl MechanicMenu {
         )
     }
 
-    fn build_bone_picker_page(&self, g: &Game<'_>) -> Page {
+    fn build_bone_picker_page(&self, g: &Game<'_>, zone_override: Option<VehiclePartZone>) -> Page {
         let Some(veh) = self.target_vehicle(g) else {
-            self.state.borrow_mut().bone_picker_actions.clear();
+            self.state.borrow_mut().bone_picker_actions =
+                vec![BonePickerAction::None, BonePickerAction::OpenMainMenu];
             return Page::new(
                 PAGE_BONE_PICKER,
-                "Choose Part for Bone",
-                vec![Row::action("No vehicle nearby")
-                    .description("Walk near a parked vehicle first.")],
+                "Choose / Swap Parts",
+                vec![
+                    Row::action("No vehicle nearby")
+                        .description("Walk near a parked vehicle first."),
+                    Row::submenu("Open Full Mechanic Workshop Menu")
+                        .description("Garages, Customer Work Orders, and Workshop Settings."),
+                ],
             );
         };
         let rad = self.state.borrow().cfg.prompt_radius_m;
         let d = snapshot_tracked(g, &self.state, &veh);
-        let zone = resolve_vehicle_zone(g, &veh, &d, rad + 1.2)
-            .map(|z| z.zone)
+        let zone = zone_override
+            .or_else(|| resolve_vehicle_zone(g, &veh, &d, rad + 1.5).map(|z| z.zone))
             .unwrap_or(VehiclePartZone::EngineBay);
-        let custom_count = veh.custom_items().map(|v| v.len()).unwrap_or(0);
-        let cur_tune = TuneStage::closest_index(d.power_pct);
+        self.state.borrow_mut().active_picker_zone = Some(zone);
 
+        let vname = vehicle_display_name(g, &self.state, &veh);
+        if let Ok(h) = veh.handle() {
+            natives::ensure_mod_kit(g, h);
+        }
+        let raw_custom = veh.custom_items().unwrap_or_default();
+        let custom_count = raw_custom.len();
+        let slot_count = {
+            let flat: Vec<(u32, u32, bool)> = raw_custom
+                .iter()
+                .map(|it| (it.hash, it.slot, it.installed))
+                .collect();
+            group_custom_slots(&flat).len()
+        };
+        viper::log!(
+            "interactive-mechanic: Bone Picker opened veh='{}' zone='{}' native_custom_items={} slots={}",
+            vname,
+            zone.label(),
+            custom_count,
+            slot_count
+        );
+
+        let cur_tune = TuneStage::closest_index(d.power_pct);
         let mut rows = Vec::new();
         let mut actions = Vec::new();
 
@@ -2229,34 +2341,41 @@ impl MechanicMenu {
                 }
 
                 rows.push(
-                    Row::action("Rebuild Engine & Oil Service")
+                    Row::action("Carry & Fit: Rebuild Engine & Oil Service")
                         .detail(format!("{}%", d.engine_pct()))
                         .description("Carry fresh engine block parts to the engine bay to restore engine & fuel health to 100%."),
                 );
                 actions.push(BonePickerAction::Op(MechanicOp::ServiceEngine));
 
                 rows.push(
-                    Row::action("Patch Fuel Tank & Lines")
+                    Row::action("Carry & Fit: Forged Engine Block (Fireproof / No Wear)")
+                        .detail("Upgrade")
+                        .description("Carries a forged engine block to the bay: restores 100% engine health, disables engine fires, and stops engine degradation."),
+                );
+                actions.push(BonePickerAction::Op(MechanicOp::InstallForgedBlock));
+
+                rows.push(
+                    Row::action("Carry & Fit: Nitrous Oxide (N2O) Bottle Kit")
+                        .detail("100% N2O")
+                        .description("Installs and fills a full Nitrous Oxide bottle kit on this vehicle."),
+                );
+                actions.push(BonePickerAction::Op(MechanicOp::InstallNitrousKit));
+
+                rows.push(
+                    Row::action("Carry & Fit: Patch Fuel Tank & Lines")
                         .detail(format!("{}%", d.petrol_pct())),
                 );
                 actions.push(BonePickerAction::Op(MechanicOp::ServicePetrolTank));
 
                 for (i, stage) in TUNE_STAGES.iter().enumerate() {
                     rows.push(
-                        Row::action(format!("Install ECU Tune: {} ({})", stage.name, stage.detail))
+                        Row::action(format!("Carry & Flash ECU Tune: {} ({})", stage.name, stage.detail))
                             .detail(if i == cur_tune { "ACTIVE" } else { "Fit" })
                             .marked(i == cur_tune)
                             .description("Choose this exact ECU / Turbo performance tune stage to carry & flash at the engine bay."),
                     );
                     actions.push(BonePickerAction::Op(MechanicOp::ApplyTuneStage(i as u8)));
                 }
-
-                rows.push(
-                    Row::submenu("Choose Native Custom Parts (Hood / Bumpers / Grille / All Slots)")
-                        .detail(format!("{custom_count} parts"))
-                        .description("Browse & pick specific GTA VI customisation items for this vehicle and walk up to fit them!"),
-                );
-                actions.push(BonePickerAction::OpenCustomSlots);
             }
             VehiclePartZone::Door(slot) => {
                 if d.door_broken[slot.index()] {
@@ -2312,10 +2431,17 @@ impl MechanicMenu {
                 }
 
                 rows.push(
-                    Row::submenu("Choose Native Custom Parts (Spoiler / Skirts / Roof / Bumpers)")
-                        .detail(format!("{custom_count} parts")),
+                    Row::action("Carry & Fit: Reinforced Chassis & Suspension Armor")
+                        .detail(format!("{}% Body", d.body_pct()))
+                        .description("Restores bodywork to 100% and reinforces hubs & suspension against deformation."),
                 );
-                actions.push(BonePickerAction::OpenCustomSlots);
+                actions.push(BonePickerAction::Op(MechanicOp::InstallReinforcedSuspension));
+
+                rows.push(
+                    Row::submenu("Choose Shop Respray Paint Color")
+                        .detail(format!("{} colors", RESPRAY_PRESETS.len())),
+                );
+                actions.push(BonePickerAction::OpenRespray);
                 rows.push(Row::submenu("All Body Panels & Glass").detail("Panels"));
                 actions.push(BonePickerAction::OpenPanels);
             }
@@ -2356,19 +2482,44 @@ impl MechanicMenu {
                 )));
 
                 rows.push(
-                    Row::submenu("Choose Native Custom Wheel / Part Items")
-                        .detail(format!("{custom_count} parts")),
+                    Row::action("Carry & Fit: Drift Slicks Compound (Low Grip)")
+                        .detail("Drift")
+                        .description("Installs low-traction drift tires (`SET_VEHICLE_REDUCE_GRIP(true)`) for effortless drifts."),
                 );
-                actions.push(BonePickerAction::OpenCustomSlots);
+                actions.push(BonePickerAction::Op(MechanicOp::SetDriftTyres(true)));
+
+                rows.push(
+                    Row::action("Carry & Fit: Street Performance Grip Compound")
+                        .detail("Grip")
+                        .description("Restores full high-traction street grip compound (`SET_VEHICLE_REDUCE_GRIP(false)`)."),
+                );
+                actions.push(BonePickerAction::Op(MechanicOp::SetDriftTyres(false)));
+
+                rows.push(
+                    Row::action("Carry & Fit: Forged Reinforced Suspension & Hubs")
+                        .detail("Heavy Duty")
+                        .description("Prevents wheel deformation and wheel snap-off while restoring chassis health to 100%."),
+                );
+                actions.push(BonePickerAction::Op(MechanicOp::InstallReinforcedSuspension));
+
                 rows.push(Row::submenu("All 4 Wheels & Tires").detail("Wheels"));
                 actions.push(BonePickerAction::OpenWheels);
             }
             VehiclePartZone::Exhaust | VehiclePartZone::BodyExterior => {
                 rows.push(
-                    Row::submenu("Choose Native Custom Parts (Exhaust / Spoiler / Bumper / Slots)")
-                        .detail(format!("{custom_count} parts")),
+                    Row::action("Carry & Fit: Performance Exhaust & Top-Speed Kit (+25%)")
+                        .detail("Upgrade")
+                        .description("Carries a performance exhaust pipe to the rear and boosts top-speed & engine power."),
                 );
-                actions.push(BonePickerAction::OpenCustomSlots);
+                actions.push(BonePickerAction::Op(MechanicOp::InstallPerformanceExhaust));
+
+                rows.push(
+                    Row::action("Carry & Fit: Nitrous Oxide (N2O) Kit")
+                        .detail("100% N2O")
+                        .description("Installs and fills a full Nitrous Oxide bottle kit."),
+                );
+                actions.push(BonePickerAction::Op(MechanicOp::InstallNitrousKit));
+
                 rows.push(
                     Row::submenu("Choose Shop Respray Paint Color")
                         .detail(format!("{} colors", RESPRAY_PRESETS.len())),
@@ -2384,18 +2535,43 @@ impl MechanicMenu {
                         .detail(format!("{}%", d.body_pct())),
                 );
                 actions.push(BonePickerAction::Op(MechanicOp::RepairBody));
+                rows.push(
+                    Row::action("Run Full Showroom Overhaul")
+                        .detail("Restore All"),
+                );
+                actions.push(BonePickerAction::Op(MechanicOp::FullOverhaul));
             }
         }
 
-        if rows.is_empty() {
-            rows.push(Row::action("No parts available for this zone"));
-            actions.push(BonePickerAction::None);
+        // Always expose BOTH grouped & flat Native GTA VI Custom Parts AND the Full Workshop Menu
+        // on EVERY bone so the player can always choose ANY custom visual part on the car!
+        rows.push(
+            Row::submenu("Native Vehicle Custom Parts (By Slot)")
+                .detail(format!("{custom_count} parts"))
+                .description("Browse GTA VI's real native customisation parts for this vehicle grouped by slot — pick one to carry & bolt on!"),
+        );
+        actions.push(BonePickerAction::OpenCustomSlots);
+
+        if custom_count > 0 {
+            rows.push(
+                Row::submenu("Browse ALL Native Custom Parts (Flat List)")
+                    .detail(format!("{custom_count} items"))
+                    .description("List every native custom part on this vehicle directly without slot submenus."),
+            );
+            actions.push(BonePickerAction::OpenAllCustomItems);
         }
+
+        rows.push(
+            Row::submenu("Open Full Mechanic Workshop Menu")
+                .detail("Workshop")
+                .description("Access Garages & Teleport, Customer Work Orders, Diagnostics, and Settings."),
+        );
+        actions.push(BonePickerAction::OpenMainMenu);
 
         self.state.borrow_mut().bone_picker_actions = actions;
         Page::new(
             PAGE_BONE_PICKER,
-            format!("Bone Picker: {}", zone.label()),
+            format!("Parts: {}", zone.label()),
             rows,
         )
     }
@@ -2730,10 +2906,18 @@ impl MechanicMenu {
                 vec![Row::action("No vehicle nearby")],
             );
         };
+        if let Ok(h) = veh.handle() {
+            natives::ensure_mod_kit(g, h);
+        }
+        let veh_h = veh.handle().ok();
         let items = veh.custom_items().unwrap_or_default();
         let flat: Vec<(u32, u32, bool)> = items
             .iter()
-            .map(|it| (it.hash, it.slot, it.installed))
+            .map(|it| {
+                let inst = veh_h.is_some_and(|h| natives::is_mod_installed(g, h, it.hash))
+                    || it.installed;
+                (it.hash, it.slot, inst)
+            })
             .collect();
         let grouped = group_custom_slots(&flat);
         self.state.borrow_mut().listed_custom_slots = grouped.clone();
@@ -2742,8 +2926,8 @@ impl MechanicMenu {
             return Page::new(
                 PAGE_CUSTOM_SLOTS,
                 "Vehicle Custom Parts",
-                vec![Row::action("No customisable part slots on this vehicle")
-                    .description("This vehicle model has no native appearance customisation items.")],
+                vec![Row::action("No native visual mod slots on this model")
+                    .description("This vehicle model has no native appearance customisation items. Use the Bone Part Picker for Forged Engine, Nitrous, ECU Tunes, Drift Slicks, Suspension, Exhaust & Respray!")],
             );
         }
 
@@ -2770,12 +2954,17 @@ impl MechanicMenu {
                 vec![Row::action("No vehicle nearby")],
             );
         };
+        let veh_h = veh.handle().ok();
         let items: Vec<(u32, bool)> = veh
             .custom_items()
             .unwrap_or_default()
             .into_iter()
             .filter(|it| it.slot == slot_id)
-            .map(|it| (it.hash, it.installed))
+            .map(|it| {
+                let inst = veh_h.is_some_and(|h| natives::is_mod_installed(g, h, it.hash))
+                    || it.installed;
+                (it.hash, inst)
+            })
             .collect();
         self.state.borrow_mut().listed_custom_items = items.clone();
 
@@ -2783,16 +2972,64 @@ impl MechanicMenu {
             .iter()
             .enumerate()
             .map(|(i, &(hash, installed))| {
-                let action_word = if installed { "Remove" } else { "Install" };
+                let action_word = if installed { "Remove" } else { "Pick Up & Fit" };
                 Row::action(format!("{action_word} Part #{} ({hash:#010X})", i + 1))
                     .detail(if installed { "INSTALLED" } else { "Available" })
                     .marked(installed)
                     .description(
-                        "Select to bolt this native GTA VI vehicle part on or unbolt it right outside the car.",
+                        "Select to carry & bolt this native GTA VI vehicle part on (or unbolt it) right outside the car.",
                     )
             })
             .collect();
         Page::new(PAGE_CUSTOM_ITEMS, format!("Slot #{slot_id} Parts"), rows)
+    }
+
+    fn build_all_custom_items_page(&self, g: &Game<'_>) -> Page {
+        let Some(veh) = self.target_vehicle(g) else {
+            self.state.borrow_mut().listed_all_custom_items.clear();
+            return Page::new(
+                PAGE_ALL_CUSTOM_ITEMS,
+                "All Native Custom Parts",
+                vec![Row::action("No vehicle nearby")],
+            );
+        };
+        if let Ok(h) = veh.handle() {
+            natives::ensure_mod_kit(g, h);
+        }
+        let veh_h = veh.handle().ok();
+        let mut items: Vec<(u32, u32, bool)> = veh
+            .custom_items()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|it| {
+                let inst = veh_h.is_some_and(|h| natives::is_mod_installed(g, h, it.hash))
+                    || it.installed;
+                (it.hash, it.slot, inst)
+            })
+            .collect();
+        items.sort_by_key(|&(h, s, _)| (s, h));
+        self.state.borrow_mut().listed_all_custom_items = items.clone();
+
+        if items.is_empty() {
+            return Page::new(
+                PAGE_ALL_CUSTOM_ITEMS,
+                "All Native Custom Parts",
+                vec![Row::action("No native custom parts on this vehicle model")],
+            );
+        }
+
+        let rows: Vec<Row> = items
+            .iter()
+            .enumerate()
+            .map(|(i, &(hash, slot, installed))| {
+                let action_word = if installed { "Remove" } else { "Pick Up & Fit" };
+                Row::action(format!("{action_word} Slot #{slot} Part #{} ({hash:#010X})", i + 1))
+                    .detail(if installed { "INSTALLED" } else { "Available" })
+                    .marked(installed)
+                    .description("Select to carry & install (or remove) this native GTA VI custom part.")
+            })
+            .collect();
+        Page::new(PAGE_ALL_CUSTOM_ITEMS, "All Native Custom Parts", rows)
     }
 
     fn build_respray_page(&self) -> Page {
@@ -2956,7 +3193,10 @@ impl MechanicMenu {
         };
         let fresh = match page_id {
             PAGE_MAIN => self.build_main_page(g),
-            PAGE_BONE_PICKER => self.build_bone_picker_page(g),
+            PAGE_BONE_PICKER => {
+                let z = self.state.borrow().active_picker_zone;
+                self.build_bone_picker_page(g, z)
+            }
             PAGE_GARAGES => self.build_garages_page(g),
             PAGE_DIAGNOSTICS => self.build_diagnostics_page(g),
             PAGE_ENGINE => self.build_engine_page(g),
@@ -2965,6 +3205,7 @@ impl MechanicMenu {
             PAGE_CUSTOM => self.build_custom_page(g),
             PAGE_CUSTOM_SLOTS => self.build_custom_slots_page(g),
             PAGE_CUSTOM_ITEMS => self.build_custom_items_page(g),
+            PAGE_ALL_CUSTOM_ITEMS => self.build_all_custom_items_page(g),
             PAGE_WORK_ORDERS => self.build_work_orders_page(g),
             PAGE_SETTINGS => self.build_settings_page(),
             _ => return,
@@ -2977,8 +3218,16 @@ impl MechanicMenu {
 
 impl MenuHandler for MechanicMenu {
     fn open(&mut self, g: &Game<'_>) -> Result<Page> {
-        self.state.borrow_mut().load_career_once(g);
-        Ok(self.build_main_page(g))
+        let direct_bone = {
+            let mut st = self.state.borrow_mut();
+            st.load_career_once(g);
+            st.open_to_bone.take()
+        };
+        if let Some(zone) = direct_bone {
+            Ok(self.build_bone_picker_page(g, Some(zone)))
+        } else {
+            Ok(self.build_main_page(g))
+        }
     }
 
     fn event(&mut self, g: &Game<'_>, m: &mut Menu, event: Event) -> Result<()> {
@@ -3082,7 +3331,7 @@ impl MenuHandler for MechanicMenu {
                                 }
                             }
                             Some(MainRowAction::BonePicker) => {
-                                m.push(self.build_bone_picker_page(g))
+                                m.push(self.build_bone_picker_page(g, None))
                             }
                             Some(MainRowAction::Garages) => m.push(self.build_garages_page(g)),
                             Some(MainRowAction::Diagnostics) => {
@@ -3131,12 +3380,18 @@ impl MenuHandler for MechanicMenu {
                             Some(BonePickerAction::OpenCustomSlots) => {
                                 m.push(self.build_custom_slots_page(g))
                             }
+                            Some(BonePickerAction::OpenAllCustomItems) => {
+                                m.push(self.build_all_custom_items_page(g))
+                            }
                             Some(BonePickerAction::OpenRespray) => m.push(self.build_respray_page()),
                             Some(BonePickerAction::OpenPanels) => {
                                 m.push(self.build_panels_page(g))
                             }
                             Some(BonePickerAction::OpenWheels) => {
                                 m.push(self.build_wheels_page(g))
+                            }
+                            Some(BonePickerAction::OpenMainMenu) => {
+                                m.push(self.build_main_page(g))
                             }
                             _ => {}
                         }
@@ -3378,6 +3633,22 @@ impl MenuHandler for MechanicMenu {
                             );
                         }
                     }
+                    (PAGE_ALL_CUSTOM_ITEMS, r) => {
+                        let picked = self.state.borrow().listed_all_custom_items.get(r).copied();
+                        if let (Some((hash, _slot, installed)), Some(v)) =
+                            (picked, self.target_vehicle(g))
+                        {
+                            closed |= self.run_op(
+                                g,
+                                m,
+                                &v,
+                                MechanicOp::ToggleCustomItem {
+                                    hash,
+                                    install: !installed,
+                                },
+                            );
+                        }
+                    }
                     (PAGE_RESPRAY, r) => {
                         if r < RESPRAY_PRESETS.len() {
                             if let Some(v) = self.target_vehicle(g) {
@@ -3604,6 +3875,55 @@ fn register(m: &mut Mod) {
                             let _ = begin_mechanic_op(g, &st_p, &veh, op)?;
                         }
                     }
+                }
+                Ok(())
+            },
+        );
+    }
+
+    // Second conflict-free bone prompt: `[G]` / `D-Pad Left` -> opens the Bone Part Picker
+    // DIRECTLY for the car bone you are standing at (attached OR already detached!), or drops
+    // any carried 3D car-part prop in one press.
+    {
+        let st_pick = state.clone();
+        m.button_prompt(
+            ButtonPrompt::new(PROMPT_PICK_PART, PadButton::Left, Key::G).priority(44),
+            move |g| {
+                if viper::host::any_menu_blocking() {
+                    return Ok(());
+                }
+                let Ok(me) = g.player() else {
+                    return Ok(());
+                };
+                if me.vehicle().ok().flatten().is_some() {
+                    let mut st = st_pick.borrow_mut();
+                    clear_carried_part(g, &mut st, None);
+                    withdraw_all_prompts(g, &mut st);
+                    return Ok(());
+                }
+
+                // If carrying a 3D part prop, `[G]` / `D-Pad Left` drops it immediately.
+                let carrying_lbl = st_pick.borrow().carried.as_ref().map(|c| c.label.clone());
+                if let Some(lbl) = carrying_lbl {
+                    let mut st = st_pick.borrow_mut();
+                    clear_carried_part(g, &mut st, Some(&format!("Dropped {lbl}.")));
+                    withdraw_all_prompts(g, &mut st);
+                    return Ok(());
+                }
+
+                // Otherwise open the Bone Part Picker directly for the bone you're standing at!
+                let zone_opt = st_pick
+                    .borrow()
+                    .proximity
+                    .as_ref()
+                    .and_then(|p| p.zone);
+                if let Some(zone) = zone_opt {
+                    {
+                        let mut st = st_pick.borrow_mut();
+                        st.open_to_bone = Some(zone);
+                        withdraw_all_prompts(g, &mut st);
+                    }
+                    g.open_menu();
                 }
                 Ok(())
             },
