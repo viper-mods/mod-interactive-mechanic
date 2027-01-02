@@ -3,25 +3,107 @@ use crate::natives::Pin;
 use crate::{core_logic::*, natives};
 use viper::{Error, Game, Result, ScriptHandle, Vec3};
 use viper_rt::engine::{self, Pool};
-use viper_rt::layout::game::{archetype, model_request};
+use viper_rt::layout::game::archetype;
+use viper_rt::link::{game_addr, game_timestamp};
 
 const RESIDENT_AFTER_MS: u64 = 350;
 const STREAM_TIMEOUT_MS: u64 = 2500;
 
-pub(super) struct Request(u16);
+// The non-ped, non-vehicle branch of HAS_MODEL_LOADED (1.0.2.1,
+// 0x1B95EAD) converts the archetype's asset slot to a streaming object,
+// then calls STREAMING_HAS_LOADED, *not* the ped/vehicle model store.
+// Do not substitute the model id, or treat the packed slot as an object.
+const INVALID_OBJECT: u32 = 0x0fff_ffff;
+const TO_OBJECT: u32 = 0x04f4_3730;
 
-impl Drop for Request {
-    fn drop(&mut self) {
-        engine::release_model_request(self.0);
+fn prop_object(hash: u64) -> Option<u32> {
+    if game_timestamp() != viper_rt::layout::game::TIMESTAMP {
+        return None;
+    }
+    let arch = engine::archetype_ptr(hash);
+    if !engine::plausible(arch) {
+        return None;
+    }
+    // SAFETY: same live archetype lookup as the native, in this callback.
+    // Verify the conversion routine before using its (u32, u32*) ABI.
+    unsafe {
+        let addr = game_addr(TO_OBJECT);
+        if engine::rd::<[u8; 12]>(addr) != *b"\x89\xc8\xf7\xd0\xa9\xff\xff\x3f\x00\x74\x1c\x41"
+            || engine::rd::<u64>(arch + archetype::MODEL_HASH) != hash
+        {
+            return None;
+        }
+        let slot = engine::rd::<u32>(arch + 0x5c);
+        let mut object = INVALID_OBJECT;
+        let convert: extern "C" fn(u32, *mut u32) = core::mem::transmute(addr);
+        convert(slot, &mut object);
+        (object < INVALID_OBJECT).then_some(object)
     }
 }
 
-pub(super) enum Visual {
+struct Request(u32);
+
+impl Drop for Request {
+    fn drop(&mut self) {
+        engine::release_streaming_object(self.0);
+    }
+}
+
+pub(super) struct Visual {
+    mesh: Mesh,
+    preview: Option<crate::preview::Preview>,
+    attempted: bool,
+}
+
+impl Visual {
+    pub fn request(spec: CarryPropSpec, since: u64) -> Self {
+        Self {
+            mesh: Mesh::request(spec, since),
+            preview: None,
+            attempted: false,
+        }
+    }
+
+    pub fn stream(&mut self, g: &Game<'_>, now: u64) {
+        let Mesh::Waiting { spec, since, .. } = &self.mesh else { return };
+        let (part, age) = (*spec, now.saturating_sub(*since));
+        self.mesh.stream(g, now);
+        if matches!(self.mesh, Mesh::Live { .. }) {
+            self.clear_preview(g);
+        } else if !self.attempted && (age >= RESIDENT_AFTER_MS || matches!(self.mesh, Mesh::Unavailable)) {
+            self.attempted = true;
+            self.preview = crate::preview::Preview::new(g, part);
+            viper::log!("carry: preview requested={} after {age} ms", self.preview.is_some());
+        }
+    }
+
+    pub fn frame(&mut self, g: &Game<'_>, ped: ScriptHandle, origin: Vec3, heading: f32) {
+        if let Some(preview) = self.preview.as_mut() {
+            preview.frame(g, ped, origin, heading);
+        } else {
+            self.mesh.frame(g, ped, origin, heading);
+        }
+    }
+
+    fn clear_preview(&mut self, g: &Game<'_>) {
+        if let Some(p) = self.preview.take() {
+            p.clear(g);
+        }
+    }
+
+    pub fn clear(&mut self, g: &Game<'_>, reason: &str) {
+        self.clear_preview(g);
+        self.mesh.clear(g, reason);
+    }
+}
+
+enum Mesh {
     Waiting {
         since: u64,
         spec: CarryPropSpec,
-        request: Option<Request>,
+        requests: [Option<Request>; 3],
         checked_variant: bool,
+        failed: [bool; 3],
     },
     Live {
         handle: ScriptHandle,
@@ -41,16 +123,9 @@ const PIN_WINDOW_MS: u64 = 1500;
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub(super) enum Phase {
     Created(u64),
-    Checking {
-        start: u64,
-        sent: u64,
-        index: usize,
-        ticks: u8,
-    },
+    Checking { start: u64, sent: u64, index: usize, ticks: u8 },
     Attached,
-    Follow {
-        first_move: Option<bool>,
-    },
+    Follow { first_move: Option<bool> },
 }
 
 impl Phase {
@@ -59,16 +134,9 @@ impl Phase {
     fn advance(&mut self, now: u64, confirmed: impl FnOnce(Pin) -> bool) -> Option<Pin> {
         let (start, index) = match self {
             Self::Created(start) if now > *start => (*start, 0),
-            Self::Checking {
-                start,
-                sent,
-                index,
-                ticks,
-            } => {
+            Self::Checking { start, sent, index, ticks } => {
                 *ticks = ticks.saturating_add(1);
-                if now.saturating_sub(*start) < PIN_WINDOW_MS
-                    && (*ticks < 2 || now.saturating_sub(*sent) < 120)
-                {
+                if now.saturating_sub(*start) < PIN_WINDOW_MS && (*ticks < 2 || now.saturating_sub(*sent) < 120) {
                     return None;
                 }
                 if confirmed(PINS[*index]) {
@@ -93,13 +161,8 @@ impl Phase {
     }
 }
 
-fn follow_target(origin: Vec3, spine: Vec3, heading: f32, spec: CarryPropSpec) -> Option<Vec3> {
-    if !origin.is_finite()
-        || !spine.is_finite()
-        || !heading.is_finite()
-        || spine.distance(origin) > 2.0
-        || spine == Vec3::ZERO
-    {
+pub(super) fn follow_target(origin: Vec3, spine: Vec3, heading: f32, spec: CarryPropSpec) -> Option<Vec3> {
+    if !origin.is_finite() || !spine.is_finite() || !heading.is_finite() || spine.distance(origin) > 2.0 || spine == Vec3::ZERO {
         return None;
     }
     // Offsets are in the player's right/forward/up frame. Spine animation
@@ -112,19 +175,19 @@ fn follow_target(origin: Vec3, spine: Vec3, heading: f32, spec: CarryPropSpec) -
 #[derive(Debug, PartialEq)]
 enum Readiness {
     Request,
-    Store,
+    Native,
     Drawable,
     Pending,
     Timeout,
 }
 
 // Like VIper's spawn_object, accept a live drawable even when HAS_MODEL_LOADED
-// is false. Also poll the actual request word, which Game::request_model hides.
-fn readiness(word: bool, store: bool, drawable: impl FnOnce() -> bool, elapsed: u64) -> Readiness {
-    if word {
+// is false. A live instance can already hold the drawable.
+fn readiness(object: bool, native: bool, drawable: impl FnOnce() -> bool, elapsed: u64) -> Readiness {
+    if object {
         Readiness::Request
-    } else if store {
-        Readiness::Store
+    } else if native {
+        Readiness::Native
     } else if drawable() {
         Readiness::Drawable
     } else if elapsed >= STREAM_TIMEOUT_MS {
@@ -134,12 +197,11 @@ fn readiness(word: bool, store: bool, drawable: impl FnOnce() -> bool, elapsed: 
     }
 }
 
-fn probe_variant(ready: &Readiness, checked: bool, elapsed: u64) -> bool {
-    *ready == Readiness::Timeout || (*ready == Readiness::Pending && !checked && elapsed >= RESIDENT_AFTER_MS)
+fn probe_variant(checked: bool, elapsed: u64) -> bool {
+    elapsed >= STREAM_TIMEOUT_MS || (!checked && elapsed >= RESIDENT_AFTER_MS)
 }
 
-// Alternate meshes from Trainer's 1.0.2.1 Vehicles & Parts catalog. Only use
-// an already resident variant of the same part, never borrow a world object.
+// Alternatives from Trainer’s Vehicles & Parts catalog. Never borrow a world object.
 fn variants(hash: u64) -> &'static [u64] {
     if hash == PROP_CAR_BODY_PANEL.model_hash {
         &[0xF2EE_044D_848B_AB59] // Scrap Parts Carbodyparts 04A
@@ -152,85 +214,103 @@ fn variants(hash: u64) -> &'static [u64] {
     }
 }
 
+fn candidates(hash: u64) -> impl Iterator<Item = u64> {
+    core::iter::once(hash).chain(variants(hash).iter().copied()).take(3)
+}
+
 fn prop_id(hash: u64) -> Option<u32> {
     let info = engine::lookup_model(hash)?;
     (!matches!(info.kind, archetype::TYPE_PED | archetype::TYPE_VEHICLE)).then_some(info.id)
 }
 
-impl Visual {
+impl Mesh {
     pub fn request(spec: CarryPropSpec, since: u64) -> Self {
         let hash = spec.model_hash;
-        let Some(id) = prop_id(hash) else {
-            viper::log!("carry: unknown or invalid prop {hash:#018x}");
-            return Self::Unavailable;
-        };
-        let word = engine::request_model(id);
-        let request = (word & model_request::INDEX_MASK != 0).then(|| Request(word));
-        viper::log!(
-            "carry: model requested {} {hash:#018x} id={id:#x} word={word:#x} accepted={}",
-            spec.prop_name,
-            request.is_some()
-        );
+        let mut requests: [Option<Request>; 3] = [None, None, None];
+        for (index, h) in candidates(hash).enumerate() {
+            let id = prop_id(h);
+            let object = id.and_then(|_| prop_object(h));
+            // Streaming holds are flags, not per-mod counters. Never double-hold
+            // shared objects or release an asset that was already resident.
+            if let Some(o) = object {
+                if !engine::streaming_object_loaded(o) && !requests.iter().flatten().any(|r| r.0 == o) {
+                    engine::request_streaming_object(o);
+                    requests[index] = Some(Request(o));
+                }
+            }
+            viper::log!(
+                "carry: {} candidate={index} hash={h:#018x} id={id:#x?} object={object:#x?} requested={}",
+                spec.prop_name,
+                requests[index].is_some()
+            );
+        }
         Self::Waiting {
             since,
             spec,
-            request,
+            requests,
             checked_variant: false,
+            failed: [false; 3],
         }
     }
 
-    // Called only on request and the slow heartbeat. Drawable checks scan the object pool.
+    // Only the slow heartbeat probes the object pool. Streaming checks are
+    // constant-time and include the matching variants from the first tick.
     pub fn stream(&mut self, g: &Game<'_>, now: u64) {
         let Self::Waiting {
             since,
             spec,
-            request,
+            requests,
             checked_variant,
+            failed,
         } = self
         else {
             return;
         };
-        let mut spec = *spec;
-        let hash = spec.model_hash;
         let elapsed = now.saturating_sub(*since);
-        let ready = readiness(
-            request
-                .as_ref()
-                .is_some_and(|r| engine::model_request_loaded(r.0)),
-            prop_id(hash).is_some_and(engine::model_loaded),
-            || engine::object_model_in_use(hash).is_some(),
-            elapsed,
-        );
-        match ready {
-            Readiness::Pending | Readiness::Timeout => {
-                if !probe_variant(&ready, *checked_variant, elapsed) {
+        let hash = spec.model_hash;
+        let probe = probe_variant(*checked_variant, elapsed);
+        *checked_variant |= probe;
+        for (index, h) in candidates(hash).enumerate() {
+            if failed[index] || prop_id(h).is_none() {
+                continue;
+            }
+            let object = prop_object(h);
+            let ready = readiness(
+                object.is_some_and(engine::streaming_object_loaded),
+                natives::prop_loaded(g, h),
+                || (index == 0 || probe) && engine::object_model_in_use(h).is_some(),
+                elapsed,
+            );
+            if matches!(ready, Readiness::Pending | Readiness::Timeout) {
+                continue;
+            }
+            viper::log!("carry: loaded {h:#018x} via {ready:?} after {elapsed} ms");
+            let hold = requests
+                .iter_mut()
+                .find(|r| r.as_ref().is_some_and(|r| Some(r.0) == object))
+                .and_then(Option::take);
+            let chosen = CarryPropSpec { model_hash: h, ..*spec };
+            match Self::spawn(g, chosen, hold) {
+                Ok(live) => {
+                    *self = live;
                     return;
                 }
-                *checked_variant = true;
-                let Some(&alt) = variants(hash).iter().find(|&&h| {
-                    prop_id(h).is_some_and(|id| {
-                        engine::model_loaded(id) || engine::object_model_in_use(h).is_some()
-                    })
-                }) else {
-                    if ready == Readiness::Timeout {
-                        viper::log!("carry: streaming timed out {hash:#018x} after {elapsed} ms");
-                        *self = Self::Unavailable;
-                    }
-                    return;
-                };
-                viper::log!("carry: original {hash:#018x} still pending after {elapsed} ms");
-                // Release the original, never retain a request for the wrong mesh.
-                *request = None;
-                spec.model_hash = alt;
-                viper::log!("carry: loaded resident variant {alt:#018x}");
+                Err(e) => {
+                    viper::log!("carry: spawn failed {h:#018x} {e:?}");
+                    // Try the next candidate on the next heartbeat. At most
+                    // one factory call per heartbeat and one per mesh.
+                    failed[index] = true;
+                    break;
+                }
             }
-            _ => viper::log!("carry: loaded {hash:#018x} via {ready:?} after {elapsed} ms"),
         }
-        let next = Self::spawn(g, spec, request.take()).unwrap_or_else(|e| {
-            viper::log!("carry: spawn failed {e:?}, still fittable");
-            Self::Unavailable
-        });
-        *self = next;
+        if elapsed >= STREAM_TIMEOUT_MS {
+            viper::log!("carry: streaming timed out {hash:#018x} after {elapsed} ms");
+            *self = Self::Unavailable;
+        }
+        if matches!(self, Self::Unavailable) {
+            let _ = g.notify("Part model unavailable. You can still fit it.");
+        }
     }
 
     fn spawn(g: &Game<'_>, spec: CarryPropSpec, request: Option<Request>) -> Result<Self> {
@@ -246,7 +326,7 @@ impl Visual {
             return Err(Error::InvalidArgument("carry transform"));
         }
         // Same engine factory and live-pool check as Game::spawn_object. The
-        // SDK wrapper would reject request-word-only readiness a second time.
+        // SDK wrapper would recheck the ped/vehicle store for a prop.
         let ptr = engine::create_object(spec.model_hash, pos, heading);
         let slot = Pool::Objects
             .slot_of(ptr)
@@ -368,10 +448,7 @@ impl Visual {
                     viper::log!("carry: {handle:?} already gone reason={reason}");
                 }
             }
-            Self::Waiting { spec, .. } => viper::log!(
-                "carry: cancelled pending {:#018x} reason={reason}",
-                spec.model_hash
-            ),
+            Self::Waiting { spec, .. } => viper::log!("carry: cancelled pending {:#018x} reason={reason}", spec.model_hash),
             Self::Unavailable => viper::log!("carry: ended without object reason={reason}"),
         }
         *self = Self::Unavailable;
@@ -385,11 +462,17 @@ mod tests {
     #[test]
     fn resident_prop_does_not_need_store_or_request() {
         assert_eq!(readiness(false, false, || true, 0), Readiness::Drawable);
-        assert_eq!(readiness(false, true, || panic!(), 0), Readiness::Store);
-        assert_eq!(
-            readiness(true, false, || panic!(), STREAM_TIMEOUT_MS),
-            Readiness::Request
-        );
+        assert_eq!(readiness(false, true, || panic!(), 0), Readiness::Native);
+        assert_eq!(readiness(true, false, || panic!(), STREAM_TIMEOUT_MS), Readiness::Request);
+    }
+
+    #[test]
+    fn all_matching_candidates_fit_the_request_budget() {
+        for spec in [PROP_CAR_DOOR, PROP_CAR_BODY_PANEL, PROP_TYRE_NEW, PROP_ENGINE_BLOCK] {
+            let mut hashes = candidates(spec.model_hash);
+            assert_eq!(hashes.next(), Some(spec.model_hash));
+            assert!(hashes.eq(variants(spec.model_hash).iter().copied()));
+        }
     }
 
     #[test]
@@ -402,27 +485,17 @@ mod tests {
 
     #[test]
     fn streaming_wait_is_bounded_and_checks_drawable_at_deadline() {
-        assert_eq!(
-            readiness(false, false, || false, STREAM_TIMEOUT_MS - 1),
-            Readiness::Pending
-        );
-        assert_eq!(
-            readiness(false, false, || false, STREAM_TIMEOUT_MS),
-            Readiness::Timeout
-        );
-        assert_eq!(
-            readiness(false, false, || true, STREAM_TIMEOUT_MS),
-            Readiness::Drawable
-        );
+        assert_eq!(readiness(false, false, || false, STREAM_TIMEOUT_MS - 1), Readiness::Pending);
+        assert_eq!(readiness(false, false, || false, STREAM_TIMEOUT_MS), Readiness::Timeout);
+        assert_eq!(readiness(false, false, || true, STREAM_TIMEOUT_MS), Readiness::Drawable);
     }
 
     #[test]
     fn early_resident_probe_runs_once_and_rechecks_at_timeout() {
-        assert!(!probe_variant(&Readiness::Pending, false, 349));
-        assert!(probe_variant(&Readiness::Pending, false, 350));
-        assert!(!probe_variant(&Readiness::Pending, true, 700));
-        assert!(probe_variant(&Readiness::Timeout, true, STREAM_TIMEOUT_MS));
-        assert!(!probe_variant(&Readiness::Drawable, false, 350));
+        assert!(!probe_variant(false, 349));
+        assert!(probe_variant(false, 350));
+        assert!(!probe_variant(true, 700));
+        assert!(probe_variant(true, STREAM_TIMEOUT_MS));
     }
 
     #[test]

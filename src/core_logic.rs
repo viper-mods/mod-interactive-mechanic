@@ -127,7 +127,7 @@ pub struct CarryPropSpec {
     pub rot_deg: (f32, f32, f32),
 }
 
-// 100% verified GTA VI 1.0.2.1 64-bit prop hashes from `PROPS` (Groups 16 & 18).
+// Catalog candidates, subject to live archetype lookup, from `PROPS` (Groups 16 & 18).
 pub const PROP_CAR_BODY_PANEL: CarryPropSpec = CarryPropSpec {
     model_hash: 0xD816_DBA6_AA58_FC41, // Scrap Parts Carbodyparts 02A
     prop_name: "Car Body Panel",
@@ -143,12 +143,6 @@ pub const PROP_CAR_DOOR: CarryPropSpec = CarryPropSpec {
 pub const PROP_TYRE_NEW: CarryPropSpec = CarryPropSpec {
     model_hash: 0x2E67_10B3_E217_B1A7, // Tyre New 01A
     prop_name: "Fresh Tire",
-    offset: (0.05, 0.40, -0.05),
-    rot_deg: (0.0, 90.0, 0.0),
-};
-pub const PROP_SUPER_WHEEL: CarryPropSpec = CarryPropSpec {
-    model_hash: 0xBA96_8934_2E45_0E7F, // Super Furia Wheel 01A
-    prop_name: "Performance Wheel",
     offset: (0.05, 0.40, -0.05),
     rot_deg: (0.0, 90.0, 0.0),
 };
@@ -212,7 +206,7 @@ pub fn carry_spec_for_op(op: MechanicOp) -> (CarryPropSpec, VehiclePartZone) {
             (PROP_TYRE_NEW, VehiclePartZone::Wheel(slot))
         }
         MechanicOp::MountAllTyres | MechanicOp::SetBulletproofTyres(_) => {
-            (PROP_SUPER_WHEEL, VehiclePartZone::Wheel(WheelSlot::FrontLeft))
+            (PROP_TYRE_NEW, VehiclePartZone::Wheel(WheelSlot::FrontLeft))
         }
         MechanicOp::ServiceEngine | MechanicOp::FullOverhaul | MechanicOp::InstallForgedBlock => {
             (PROP_ENGINE_BLOCK, VehiclePartZone::EngineBay)
@@ -222,7 +216,7 @@ pub fn carry_spec_for_op(op: MechanicOp) -> (CarryPropSpec, VehiclePartZone) {
         }
         MechanicOp::ApplyTuneStage(_) => (PROP_TOOLBOX, VehiclePartZone::EngineBay),
         MechanicOp::SetDriftTyres(_) => {
-            (PROP_SUPER_WHEEL, VehiclePartZone::Wheel(WheelSlot::FrontLeft))
+            (PROP_TYRE_NEW, VehiclePartZone::Wheel(WheelSlot::FrontLeft))
         }
         MechanicOp::InstallReinforcedSuspension => {
             (PROP_CAR_BUMPER, VehiclePartZone::Wheel(WheelSlot::FrontLeft))
@@ -1023,6 +1017,7 @@ pub struct VehicleDiagnostics {
     pub door_damaged: [bool; 6],
     pub door_open: [bool; 6],
     pub wheel_count: u32,
+    pub wheels_removed: [bool; 4],
     pub tyre_burst: [bool; 4],
     pub tyre_on_rim: [bool; 4],
     pub window_intact: [bool; 4],
@@ -1047,6 +1042,7 @@ impl Default for VehicleDiagnostics {
             door_damaged: [false; 6],
             door_open: [false; 6],
             wheel_count: 4,
+            wheels_removed: [false; 4],
             tyre_burst: [false; 4],
             tyre_on_rim: [false; 4],
             window_intact: [true; 4],
@@ -1068,6 +1064,7 @@ impl VehicleDiagnostics {
         }
         for i in 0..4 {
             if tracked.tyres[i] {
+                self.wheels_removed[i] = true;
                 self.tyre_burst[i] = true;
                 self.tyre_on_rim[i] = true;
             }
@@ -1286,7 +1283,7 @@ impl MechanicOp {
             Self::CloseDoor(d) => format!("Closed {}.", d.name()),
             Self::DetachDoor(d) => format!("Removed {}.", d.name()),
             Self::InstallDoor(d) => format!("Installed brand-new {}!", d.name()),
-            Self::RemoveTyre(w) => format!("Unbolted {} down to the rim.", w.name()),
+            Self::RemoveTyre(w) => format!("Removed {} and wheel.", w.name()),
             Self::MountTyre(w) => format!("Mounted fresh {}!", w.name()),
             Self::MountAllTyres => String::from("Mounted fresh tires on all wheels!"),
             Self::SetBulletproofTyres(true) => String::from("Bulletproof tires installed!"),
@@ -1488,6 +1485,7 @@ pub fn prompts_for_zone(zone: VehiclePartZone, diag: &VehicleDiagnostics) -> Zon
 pub struct SurgicalRestorePlan {
     pub keep_doors_broken: [bool; 6],
     pub keep_doors_open: [bool; 6],
+    pub keep_wheels_removed: [bool; 4],
     pub keep_tyres_burst: [bool; 4],
     pub keep_tyres_on_rim: [bool; 4],
     pub keep_windows_missing: [bool; 4],
@@ -1498,6 +1496,34 @@ pub struct SurgicalRestorePlan {
 }
 
 impl SurgicalRestorePlan {
+    /// Only rebuild the vehicle for a detached fragment. A puncture
+    /// alone is handled by the game's targeted tyre repair.
+    pub fn for_wheels(diag: &VehicleDiagnostics, mounted: Option<WheelSlot>) -> Option<Self> {
+        let mut plan = Self {
+            keep_doors_broken: diag.door_broken,
+            keep_doors_open: diag.door_open,
+            keep_wheels_removed: diag.wheels_removed,
+            keep_tyres_burst: diag.tyre_burst,
+            keep_tyres_on_rim: diag.tyre_on_rim,
+            keep_windows_missing: diag.window_intact.map(|intact| !intact),
+            restore_engine_hp: diag.engine_hp,
+            restore_body_hp: diag.body_hp,
+            restore_petrol_hp: diag.petrol_hp,
+            restore_dirt: diag.dirt,
+        };
+        let mut rebuild = false;
+        for wheel in WheelSlot::ALL {
+            if mounted.is_none() || mounted == Some(wheel) {
+                let i = wheel.index();
+                rebuild |= diag.wheels_removed[i];
+                plan.keep_wheels_removed[i] = false;
+                plan.keep_tyres_burst[i] = false;
+                plan.keep_tyres_on_rim[i] = false;
+            }
+        }
+        rebuild.then_some(plan)
+    }
+
     /// Plans a surgical install of ONE door/panel (`installed_door`), keeping every other panel,
     /// tyre, window, engine/body wear, and dirt untouched.
     pub fn for_single_door_install(diag: &VehicleDiagnostics, installed_door: DoorSlot) -> Self {
@@ -1518,6 +1544,7 @@ impl SurgicalRestorePlan {
         Self {
             keep_doors_broken,
             keep_doors_open,
+            keep_wheels_removed: diag.wheels_removed,
             keep_tyres_burst: diag.tyre_burst,
             keep_tyres_on_rim: diag.tyre_on_rim,
             keep_windows_missing,
@@ -1543,6 +1570,7 @@ impl SurgicalRestorePlan {
         Self {
             keep_doors_broken: diag.door_broken,
             keep_doors_open: diag.door_open,
+            keep_wheels_removed: diag.wheels_removed,
             keep_tyres_burst: diag.tyre_burst,
             keep_tyres_on_rim: diag.tyre_on_rim,
             keep_windows_missing,
@@ -2037,6 +2065,38 @@ mod tests {
     }
 
     #[test]
+    fn refitting_one_wheel_preserves_other_fragments_and_punctures() {
+        let mut d = VehicleDiagnostics::default();
+        d.engine_hp = 401.0;
+        d.door_broken[2] = true;
+        d.window_intact[3] = false;
+        d.tyre_burst[1] = true;
+        assert!(SurgicalRestorePlan::for_wheels(&d, None).is_none());
+        let mut parts = DetachedParts::default();
+        parts.mark_tyre_removed(WheelSlot::FrontLeft);
+        parts.mark_tyre_removed(WheelSlot::RearRight);
+        d.merge_detached(&parts);
+        let one = SurgicalRestorePlan::for_wheels(&d, Some(WheelSlot::RearRight)).unwrap();
+        assert_eq!(one.keep_wheels_removed, [true, false, false, false]);
+        assert_eq!(one.keep_tyres_burst, [true, true, false, false]);
+        assert!(one.keep_doors_broken[2] && one.keep_windows_missing[3]);
+        assert_eq!(one.restore_engine_hp, 401.0);
+        let all = SurgicalRestorePlan::for_wheels(&d, None).unwrap();
+        assert_eq!(all.keep_wheels_removed, [false; 4]);
+        assert_eq!(all.keep_tyres_burst, [false; 4]);
+        assert_eq!(SurgicalRestorePlan::for_single_door_install(&d, DoorSlot::Hood).keep_wheels_removed, d.wheels_removed);
+        assert_eq!(SurgicalRestorePlan::for_single_window_install(&d, WindowSlot::FrontLeft).keep_wheels_removed, d.wheels_removed);
+    }
+
+    #[test]
+    fn all_tire_jobs_use_the_resolvable_tire_family() {
+        for op in [MechanicOp::MountAllTyres, MechanicOp::SetDriftTyres(true),
+            MechanicOp::SetDriftTyres(false), MechanicOp::SetBulletproofTyres(true)] {
+            assert_eq!(carry_spec_for_op(op).0.model_hash, 0x2e67_10b3_e217_b1a7);
+        }
+    }
+
+    #[test]
     fn surgical_door_install_preserves_all_other_damage_and_removals() {
         let mut diag = VehicleDiagnostics::default();
         diag.door_broken[DoorSlot::FrontLeft.index()] = true;
@@ -2394,7 +2454,7 @@ mod tests {
             ),
             (
                 MechanicOp::SetDriftTyres(true),
-                PROP_SUPER_WHEEL.model_hash,
+                PROP_TYRE_NEW.model_hash,
                 VehiclePartZone::Wheel(WheelSlot::FrontLeft),
             ),
             (

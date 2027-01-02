@@ -222,17 +222,65 @@ pub fn wheel_to_sdk(slot: WheelSlot) -> Wheel {
 // =================================================================================================
 
 pub fn bone_world_pos(g: &Game<'_>, h: ScriptHandle, bone_name: &str) -> Option<Pt3> {
-    let bone_hash = joaat(bone_name);
-    let mut a = Args::new();
-    a.handle(h).u32(bone_hash);
-    // SAFETY: ENTITY::GET_ENTITY_BONE_INDEX_BY_NAME(Handle, u32) -> i32
-    let idx = unsafe { g.call_by_hash(NATIVE_GET_ENTITY_BONE_INDEX_BY_NAME, &a, 1) }?.i32();
-    if idx < 0 {
-        return None;
-    }
+    let idx = bone_index(g, h, bone_name)?;
     let v = bone_position(g, h, idx)?;
     let pt = Pt3::new(v.x, v.y, v.z);
     pt.is_nonzero().then_some(pt)
+}
+
+fn bone_index(g: &Game<'_>, h: ScriptHandle, bone_name: &str) -> Option<i32> {
+    let mut a = Args::new();
+    a.handle(h).u32(joaat(bone_name));
+    // SAFETY: ENTITY::GET_ENTITY_BONE_INDEX_BY_NAME(Handle, u32) -> i32.
+    let idx = unsafe { g.call_by_hash(NATIVE_GET_ENTITY_BONE_INDEX_BY_NAME, &a, 1) }?.i32();
+    (idx >= 0).then_some(idx)
+}
+
+pub fn prop_loaded(g: &Game<'_>, hash: u64) -> bool {
+    let mut args = Args::new();
+    args.u64(hash);
+    // SAFETY: STREAMING::HAS_MODEL_LOADED(u64) -> bool, RVA 0x44695E0.
+    unsafe { g.call_by_hash(0x622A_2E49_ED7C_4747, &args, 1) }.is_some_and(|r| r.bool())
+}
+
+pub fn wheel_broken(g: &Game<'_>, h: ScriptHandle, bone: i32) -> Option<bool> {
+    if bone <= 0 {
+        return None;
+    }
+    let mut args = Args::new();
+    args.handle(h).i32(bone);
+    // SAFETY: ENTITY::_IS_FRAGMENT_BONE_BROKEN(Handle, i32), RVA 0x3C0EBB0.
+    Some(unsafe { g.call_by_hash(0xD336_C479_8690_C1D2, &args, 1) }?.bool())
+}
+
+fn removable_bone(index: Option<i32>) -> Option<i32> {
+    index.filter(|&i| i > 0)
+}
+
+#[test]
+fn never_break_a_missing_or_root_fragment() {
+    for invalid in [None, Some(-1), Some(0)] {
+        assert_eq!(removable_bone(invalid), None);
+    }
+    assert_eq!(removable_bone(Some(37)), Some(37));
+}
+
+pub fn wheel_fragment(g: &Game<'_>, h: ScriptHandle, slot: WheelSlot) -> Option<bool> {
+    wheel_broken(g, h, bone_index(g, h, slot.bone_name())?)
+}
+
+pub fn detach_wheel(g: &Game<'_>, h: ScriptHandle, slot: WheelSlot) -> Option<i32> {
+    // 0 selects the entire fragment in the native. Never pass the root,
+    // a wheel ordinal, a script tyre index or an estimated location.
+    let bone = removable_bone(bone_index(g, h, slot.bone_name()))?;
+    if !wheel_broken(g, h, bone)? {
+        let mut args = Args::new();
+        args.handle(h).i32(bone).bool(true);
+        // SAFETY: ENTITY::_BREAK_ENTITY_FRAGMENT_AT_BONE(Handle, i32, bool),
+        // RVA 0x3C05E80. The game validates the bone's fragment group.
+        unsafe { g.call_by_hash(0x6794_003C_E830_F2E7, &args, 0) }?;
+    }
+    Some(bone)
 }
 
 pub fn bone_position(g: &Game<'_>, h: ScriptHandle, idx: i32) -> Option<Vec3> {
@@ -620,7 +668,10 @@ pub fn apply_surgical_restore(g: &Game<'_>, veh: &Vehicle<'_>, plan: &SurgicalRe
     }
     for slot in WheelSlot::ALL {
         let i = slot.index();
-        if plan.keep_tyres_burst[i] {
+        if plan.keep_wheels_removed[i] {
+            let bone = detach_wheel(g, h, slot);
+            viper::log!("wheel: restore missing {slot:?} bone={bone:?}");
+        } else if plan.keep_tyres_burst[i] {
             let _ = veh.burst_tyre(wheel_to_sdk(slot), plan.keep_tyres_on_rim[i], 1000.0);
         }
     }

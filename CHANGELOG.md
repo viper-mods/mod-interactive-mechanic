@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.1.1-beta.5
+
+- Request the streaming assets for matching doors, body panels and tires together. Drift and reinforced tires use the same tire models as individual replacements.
+- Show a projected 2D preview at the carry position after 350 ms if the 3D part is still loading. A short notice explains when the model is unavailable. Fitting and dropping still work.
+- Remove wheels at their named bones and check separation before counting a removal. Try a targeted tire repair first and restore other tracked damage if a wheel needs a vehicle rebuild.
+
 ## v0.1.1-beta.4
 
 - Held keys at startup or after a keyboard source change wait for release before opening the menu. Driving inputs pressed after closing no longer extend the control block. Added menu opening and timeout diagnostics.

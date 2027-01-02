@@ -1,4 +1,4 @@
-//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.1-beta.3):
+//! Interactive Mechanic (`viper_interactive_mechanic` v0.1.1-beta.5):
 //! Hands-on FiveM-inspired vehicle mechanic mod for GTA VI `1.0.2.1`.
 //!
 //! Park any vehicle (right outside any of Leonida's 32 Pay 'n' Spray & Auto Shops or anywhere),
@@ -20,6 +20,7 @@ extern crate alloc;
 mod carry;
 mod core_logic;
 mod natives;
+mod preview;
 
 use alloc::format;
 use alloc::rc::Rc;
@@ -918,6 +919,52 @@ fn removed_part_fit(op: MechanicOp) -> Option<MechanicOp> {
     }
 }
 
+// The game rebuilds fragments asynchronously. Recheck both handle and pool
+// generation before restoring unrelated damage on the rebuilt vehicle.
+fn rebuild_parts(g: &Game<'_>, veh: &Vehicle<'_>, h: ScriptHandle, plan: SurgicalRestorePlan) {
+    let generation = veh.entity().slot();
+    natives::set_vehicle_fixed(g, veh);
+    g.after(140, move |g| {
+        if let Some(v) = g.vehicle_from_handle(h).filter(|v| v.entity().slot() == generation) {
+            natives::apply_surgical_restore(g, &v, &plan);
+        }
+        Ok(())
+    });
+}
+
+fn mount_wheels(
+    g: &Game<'_>,
+    veh: &Vehicle<'_>,
+    h: ScriptHandle,
+    before: &VehicleDiagnostics,
+    slot: Option<WheelSlot>,
+) {
+    if let Some(slot) = slot {
+        let _ = veh.fix_tyre(natives::wheel_to_sdk(slot));
+    } else {
+        natives::fix_all_tyres(veh);
+    }
+    let Some(plan) = SurgicalRestorePlan::for_wheels(before, slot) else { return };
+    let generation = veh.entity().slot();
+    let removed = before.wheels_removed;
+    // Give the targeted repair a tick first. Some vehicles require the
+    // fragment to be rebuilt separately. Leave ordinary punctures alone.
+    g.after(100, move |g| {
+        let Some(v) = g.vehicle_from_handle(h).filter(|v| v.entity().slot() == generation) else {
+            return Ok(());
+        };
+        let rebuild = WheelSlot::ALL.into_iter().any(|w| {
+            removed[w.index()] && !plan.keep_wheels_removed[w.index()]
+                && natives::wheel_fragment(g, h, w) != Some(false)
+        });
+        viper::log!("wheel: mount {slot:?} rebuild={rebuild} keep={:?}", plan.keep_wheels_removed);
+        if rebuild {
+            rebuild_parts(g, &v, h, plan.clone());
+        }
+        Ok(())
+    });
+}
+
 /// Applies the actual GTA VI native mutation for `op` on `veh`.
 fn execute_op_now(
     g: &Game<'_>,
@@ -974,41 +1021,50 @@ fn execute_op_now(
         }
         MechanicOp::InstallDoor(slot) => {
             let plan = SurgicalRestorePlan::for_single_door_install(&before, slot);
-            natives::set_vehicle_fixed(g, &veh);
-            // Re-apply every OTHER part's saved damage/missing state after Vehicle_RequestFix ticks.
-            let restore_handle = h;
-            g.after(140, move |g2| {
-                if let Some(v2) = g2.vehicle_from_handle(restore_handle) {
-                    natives::apply_surgical_restore(g2, &v2, &plan);
-                }
-                Ok(())
-            });
+            rebuild_parts(g, &veh, h, plan);
             let mut st = state.borrow_mut();
             st.tracked_mut(h).mark_door_installed(slot);
             st.career.parts_installed = st.career.parts_installed.saturating_add(1);
             st.save_career(g);
         }
         MechanicOp::RemoveTyre(slot) => {
-            if !veh.tyres_can_burst().unwrap_or(true) {
-                let _ = veh.set_tyres_can_burst(true);
-            }
-            let _ = veh.burst_tyre(natives::wheel_to_sdk(slot), true, 1000.0);
-            {
-                let mut st = state.borrow_mut();
-                st.tracked_mut(h).mark_tyre_removed(slot);
-                st.career.parts_removed = st.career.parts_removed.saturating_add(1);
-                st.save_career(g);
-            }
+            let Some(bone) = natives::detach_wheel(g, h, slot) else {
+                viper::log!("wheel: no detachable bone for {slot:?}");
+                let _ = g.notify("This wheel cannot be removed.");
+                return Ok(());
+            };
+            let generation = veh.entity().slot();
+            viper::log!("wheel: detach {slot:?} bone={bone} vehicle={h:?} slot={generation:#x}");
+            let pending = state.clone();
+            g.after(160, move |g| {
+                let Some(v) = g.vehicle_from_handle(h).filter(|v| v.entity().slot() == generation) else {
+                    return Ok(());
+                };
+                let broken = natives::wheel_broken(g, h, bone);
+                viper::log!("wheel: check {slot:?} bone={bone} broken={broken:?}");
+                if broken != Some(true) {
+                    let _ = g.notify("Wheel separation could not be confirmed.");
+                    return Ok(());
+                }
+                {
+                    let mut st = pending.borrow_mut();
+                    st.tracked_mut(h).mark_tyre_removed(slot);
+                    st.career.parts_removed = st.career.parts_removed.saturating_add(1);
+                    st.save_career(g);
+                }
+                finish_op(g, &pending, &v, op, charged)
+            });
+            return Ok(());
         }
         MechanicOp::MountTyre(slot) => {
-            let _ = veh.fix_tyre(natives::wheel_to_sdk(slot));
+            mount_wheels(g, &veh, h, &before, Some(slot));
             let mut st = state.borrow_mut();
             st.tracked_mut(h).mark_tyre_mounted(slot);
             st.career.parts_installed = st.career.parts_installed.saturating_add(1);
             st.save_career(g);
         }
         MechanicOp::MountAllTyres => {
-            natives::fix_all_tyres(&veh);
+            mount_wheels(g, &veh, h, &before, None);
             let mut st = state.borrow_mut();
             st.tracked_mut(h).mark_all_tyres_mounted();
             st.career.parts_installed = st.career.parts_installed.saturating_add(4);
@@ -1017,7 +1073,7 @@ fn execute_op_now(
         MechanicOp::SetBulletproofTyres(on) => {
             let _ = veh.set_tyres_can_burst(!on);
             if on {
-                natives::fix_all_tyres(&veh);
+                mount_wheels(g, &veh, h, &before, None);
                 let mut st = state.borrow_mut();
                 st.tracked_mut(h).mark_all_tyres_mounted();
                 st.career.parts_installed = st.career.parts_installed.saturating_add(1);
@@ -1033,14 +1089,7 @@ fn execute_op_now(
         }
         MechanicOp::InstallWindow(slot) => {
             let plan = SurgicalRestorePlan::for_single_window_install(&before, slot);
-            natives::set_vehicle_fixed(g, &veh);
-            let restore_handle = h;
-            g.after(140, move |g2| {
-                if let Some(v2) = g2.vehicle_from_handle(restore_handle) {
-                    natives::apply_surgical_restore(g2, &v2, &plan);
-                }
-                Ok(())
-            });
+            rebuild_parts(g, &veh, h, plan);
             let mut st = state.borrow_mut();
             st.tracked_mut(h).mark_window_installed(slot);
             st.career.parts_installed = st.career.parts_installed.saturating_add(1);
@@ -1162,12 +1211,23 @@ fn execute_op_now(
         }
     }
 
+    finish_op(g, state, &veh, op, charged)
+}
+
+fn finish_op(
+    g: &Game<'_>,
+    state: &Rc<RefCell<ModState>>,
+    veh: &Vehicle<'_>,
+    op: MechanicOp,
+    charged: u32,
+) -> Result<()> {
+    let cfg = state.borrow().cfg;
     if removed_part_fit(op).is_some() {
         let on_foot = !player_in_vehicle(g);
         let dropped = matches!(op, MechanicOp::DetachDoor(_)) && cfg.drop_removed_panels;
         viper::log!("carry: part removed {op:?} enabled={} dropped={dropped} on_foot={on_foot}", cfg.carry_props);
         if cfg.carry_props && !dropped && on_foot {
-            if let Err(e) = start_carrying_part(g, state, &veh, op, true) {
+            if let Err(e) = start_carrying_part(g, state, veh, op, true) {
                 viper::log!("carry: start failed {e:?}");
             }
         }
@@ -1186,7 +1246,7 @@ fn execute_op_now(
 
     // Check active Customer Work Order completion slightly after any surgical restore settles.
     let state_chk = state.clone();
-    g.after(220, move |g2| {
+    g.after(320, move |g2| {
         check_work_order_completion(g2, &state_chk);
         Ok(())
     });
@@ -2550,7 +2610,7 @@ impl MechanicMenu {
                 if d.tyre_burst[i] {
                     rows.push(
                         Row::action(format!("Pick Up & Mount Fresh {}", slot.name()))
-                            .detail(if d.tyre_on_rim[i] { "ON RIM" } else { "FLAT" })
+                            .detail(if d.wheels_removed[i] { "REMOVED" } else if d.tyre_on_rim[i] { "ON RIM" } else { "FLAT" })
                             .description("Carry a brand-new tire in your hands and bolt it onto this wheel hub."),
                     );
                     actions.push(BonePickerAction::Op(MechanicOp::MountTyre(slot)));
@@ -2558,7 +2618,7 @@ impl MechanicMenu {
                     rows.push(
                         Row::action(format!("Unbolt / Remove {} (Into Hands)", slot.name()))
                             .detail("Intact")
-                            .description("Unbolts the tire down to the bare rim and puts it in your hands."),
+                            .description("Unbolts the wheel and puts it in your hands."),
                     );
                     actions.push(BonePickerAction::Op(MechanicOp::RemoveTyre(slot)));
                 }
@@ -2928,7 +2988,7 @@ impl MechanicMenu {
             let (label, detail) = if d.tyre_burst[i] {
                 (
                     format!("Mount Fresh {}", slot.name()),
-                    if d.tyre_on_rim[i] { "ON RIM" } else { "FLAT" },
+                    if d.wheels_removed[i] { "REMOVED" } else if d.tyre_on_rim[i] { "ON RIM" } else { "FLAT" },
                 )
             } else {
                 (format!("Unbolt / Remove {}", slot.name()), "Intact")
@@ -2936,7 +2996,7 @@ impl MechanicMenu {
             rows.push(
                 Row::action(label)
                     .detail(detail)
-                    .description("Unbolt a tire down to the bare rim or mount a fresh replacement tire."),
+                    .description("Unbolt a wheel or mount a fresh replacement tire."),
             );
         }
 

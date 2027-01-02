@@ -8,7 +8,7 @@ Hands-on FiveM-inspired interactive vehicle mechanic mod for **GTA VI (`1.0.2.1`
 - **Take Parts Off & Bolt New Parts On**:
   - **Engine Bay**: Open/close/detach/install the hood, check engine & petrol tank health %, headlights, and service/rebuild smoking engines.
   - **Body Panels (Doors, Hood, Trunk)**: Physically detach any individual door, hood, or trunk (either cleanly into your workshop or dropped onto the ground!) and bolt on a brand-new replacement panel. Single-panel installation uses surgical state snapshot/restore so other missing panels, burst tires, engine wear, and dirt stay untouched.
-  - **Wheels & Tires (`FL`, `FR`, `RL`, `RR`)**: Walk up to each wheel to unbolt/remove the tire down to the rim, mount a fresh replacement tire, or upgrade the vehicle to Bulletproof Tires.
+  - **Wheels & Tires (`FL`, `FR`, `RL`, `RR`)**: Walk up to each wheel to remove the wheel at its skeleton bone, mount a fresh replacement tire, or upgrade the vehicle to Bulletproof Tires.
   - **Windows & Glass**: Remove or install individual windows and roll them up/down.
 - **Authentic Timed GTA VI Mechanic Animations**: Plays verified GTA VI mechanic scenarios (`Inspect Engine`, `Weld`, `Angle Grinder`, `Clean Rims`, `Buff Hood With Rag`, `Browse Toolbox`) with a live on-screen progress bar.
 - **Performance, Native Custom Parts & Shop Detail Right Outside the Car**:
