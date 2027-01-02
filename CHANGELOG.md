@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.1.1-beta.4
+
+- Held keys at startup or after a keyboard source change wait for release before opening the menu. Driving inputs pressed after closing no longer extend the control block. Added menu opening and timeout diagnostics.
+
 ## v0.1.1-beta.3
 
 - Check for a matching resident door, panel or tire after 350 ms while keeping the full streaming window if none is available.
